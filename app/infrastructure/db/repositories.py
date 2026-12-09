@@ -6,17 +6,27 @@ Repositories translate between table rows and domain entities. Soft-deleted rows
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any
 
+from sqlalchemy import exists, func, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlmodel.sql.expression import SelectOfScalar
 
+from app.application.dto import AvailabilityQuery, Page, Pagination
+from app.application.outbox import OutboxMessage
 from app.domain.entities import Booking, Hotel, Room, StayPeriod, User
 from app.domain.exceptions import AlreadyExistsError
-from app.infrastructure.db.tables import BookingTable, HotelTable, RoomTable, UserTable
+from app.infrastructure.db.tables import (
+    BookingTable,
+    HotelTable,
+    OutboxTable,
+    RoomTable,
+    UserTable,
+)
 
 HOTEL_FILTER_FIELDS = {"country", "city", "grade", "restaurant", "gym"}
 
@@ -37,6 +47,18 @@ async def _save[RowT: SQLModel](
     except IntegrityError as exc:
         raise AlreadyExistsError("Record conflicts with existing data") from exc
     return row
+
+
+async def _paginate[RowT: SQLModel, EntityT](
+    session: AsyncSession,
+    query: SelectOfScalar[RowT],
+    page: Pagination,
+    to_entity: Callable[[RowT], EntityT],
+) -> Page[EntityT]:
+    """Run `query` for one page and count all matching rows."""
+    total = (await session.exec(select(func.count()).select_from(query.subquery()))).one()
+    rows = (await session.exec(query.limit(page.limit).offset(page.offset))).all()
+    return Page.of([to_entity(row) for row in rows], total, page)
 
 
 class SqlUserRepository:
@@ -100,23 +122,22 @@ class SqlHotelRepository:
         row = (await self._session.exec(query)).first()
         return self._to_entity(row) if row else None
 
-    async def search(self, filters: dict[str, Any]) -> Sequence[Hotel]:
+    async def search(self, filters: dict[str, Any], page: Pagination) -> Page[Hotel]:
         query = select(HotelTable).where(col(HotelTable.is_active))
         for key, value in filters.items():
             if key not in HOTEL_FILTER_FIELDS:
                 raise ValueError(f"Unsupported hotel filter: {key}")
             query = query.where(getattr(HotelTable, key) == value)
-        rows = (await self._session.exec(query.order_by(col(HotelTable.id)))).all()
-        return [self._to_entity(row) for row in rows]
+        query = query.order_by(col(HotelTable.id))
+        return await _paginate(self._session, query, page, self._to_entity)
 
-    async def list_by_owner(self, owner_id: int) -> Sequence[Hotel]:
+    async def list_by_owner(self, owner_id: int, page: Pagination) -> Page[Hotel]:
         query = (
             select(HotelTable)
             .where(HotelTable.owner_id == owner_id, col(HotelTable.is_active))
             .order_by(col(HotelTable.id))
         )
-        rows = (await self._session.exec(query)).all()
-        return [self._to_entity(row) for row in rows]
+        return await _paginate(self._session, query, page, self._to_entity)
 
 
 class SqlRoomRepository:
@@ -140,14 +161,49 @@ class SqlRoomRepository:
         row = (await self._session.exec(query)).first()
         return self._to_entity(row) if row else None
 
-    async def list_by_hotel(self, hotel_id: int) -> Sequence[Room]:
+    async def list_by_hotel(self, hotel_id: int, page: Pagination) -> Page[Room]:
         query = (
             select(RoomTable)
             .where(RoomTable.hotel_id == hotel_id, col(RoomTable.is_active))
             .order_by(col(RoomTable.id))
         )
-        rows = (await self._session.exec(query)).all()
-        return [self._to_entity(row) for row in rows]
+        return await _paginate(self._session, query, page, self._to_entity)
+
+    async def deactivate_by_hotel(self, hotel_id: int) -> None:
+        await self._session.exec(
+            update(RoomTable).where(col(RoomTable.hotel_id) == hotel_id).values(is_active=False)
+        )
+
+    async def search_available(self, query: AvailabilityQuery, page: Pagination) -> Page[Room]:
+        overlapping_booking = exists().where(
+            col(BookingTable.room_id) == RoomTable.id,
+            col(BookingTable.is_active),
+            col(BookingTable.date_from) < query.date_to,
+            col(BookingTable.date_to) > query.date_from,
+        )
+        statement = (
+            select(RoomTable)
+            .join(HotelTable, col(HotelTable.id) == col(RoomTable.hotel_id))
+            .where(
+                col(RoomTable.is_active),
+                col(HotelTable.is_active),
+                col(RoomTable.adults) >= query.adults,
+                col(RoomTable.children) >= query.children,
+                ~overlapping_booking,
+            )
+        )
+        if query.country is not None:
+            statement = statement.where(HotelTable.country == query.country)
+        if query.city is not None:
+            statement = statement.where(HotelTable.city == query.city)
+        if query.hotel_id is not None:
+            statement = statement.where(RoomTable.hotel_id == query.hotel_id)
+        if query.min_price is not None:
+            statement = statement.where(col(RoomTable.price) >= query.min_price)
+        if query.max_price is not None:
+            statement = statement.where(col(RoomTable.price) <= query.max_price)
+        statement = statement.order_by(col(RoomTable.price), col(RoomTable.id))
+        return await _paginate(self._session, statement, page, self._to_entity)
 
 
 class SqlBookingRepository:
@@ -173,14 +229,13 @@ class SqlBookingRepository:
         row = (await self._session.exec(query)).first()
         return self._to_entity(row) if row else None
 
-    async def list_by_user(self, user_id: int) -> Sequence[Booking]:
+    async def list_by_user(self, user_id: int, page: Pagination) -> Page[Booking]:
         query = (
             select(BookingTable)
             .where(BookingTable.user_id == user_id, col(BookingTable.is_active))
-            .order_by(col(BookingTable.date_from))
+            .order_by(col(BookingTable.date_from), col(BookingTable.id))
         )
-        rows = (await self._session.exec(query)).all()
-        return [self._to_entity(row) for row in rows]
+        return await _paginate(self._session, query, page, self._to_entity)
 
     async def has_overlap(self, room_id: int, period: StayPeriod) -> bool:
         query = select(BookingTable.id).where(
@@ -190,3 +245,30 @@ class SqlBookingRepository:
             BookingTable.date_to > period.date_from,
         )
         return (await self._session.exec(query.limit(1))).first() is not None
+
+
+class SqlOutboxRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    @staticmethod
+    def _to_message(row: OutboxTable) -> OutboxMessage:
+        return OutboxMessage(**row.model_dump())
+
+    async def add(self, message: OutboxMessage) -> OutboxMessage:
+        return self._to_message(await _save(self._session, OutboxTable, asdict(message)))
+
+    async def update(self, message: OutboxMessage) -> OutboxMessage:
+        return await self.add(message)
+
+    async def fetch_pending(self, limit: int, max_attempts: int) -> list[OutboxMessage]:
+        query = (
+            select(OutboxTable)
+            .where(col(OutboxTable.processed_at).is_(None), OutboxTable.attempts < max_attempts)
+            .order_by(col(OutboxTable.id))
+            .limit(limit)
+            # Several relays can run at once; each takes rows the others have not locked.
+            .with_for_update(skip_locked=True)
+        )
+        rows = (await self._session.exec(query)).all()
+        return [self._to_message(row) for row in rows]

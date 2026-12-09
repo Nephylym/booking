@@ -1,11 +1,12 @@
 import pytest
 
-from app.application.dto import CreateHotel, HotelFilters, UpdateHotel
+from app.application.dto import CreateHotel, HotelFilters, Pagination, UpdateHotel
 from app.application.services.hotels import (
     HotelService,
     hotel_key,
     hotel_list_key,
     hotel_rooms_key,
+    hotel_rooms_prefix,
 )
 from app.domain.entities import Hotel, Room, User
 from app.domain.exceptions import (
@@ -15,6 +16,8 @@ from app.domain.exceptions import (
     ValidationError,
 )
 from tests.fakes import FakeCache, FakeDatabase
+
+PAGE = Pagination()
 
 
 def hotel_data(name: str = "Other", city: str = "Lviv", gym: bool = True) -> CreateHotel:
@@ -37,31 +40,31 @@ async def test_create_hotel_rejects_duplicate_name(
 async def test_list_filters_hotels(hotel_service: HotelService, user: User, hotel: Hotel) -> None:
     await hotel_service.create(user.id, hotel_data())
 
-    lviv = await hotel_service.search(HotelFilters(city="Lviv"))
-    everything = await hotel_service.search(HotelFilters())
+    lviv = await hotel_service.search(HotelFilters(city="Lviv"), PAGE)
+    everything = await hotel_service.search(HotelFilters(), PAGE)
 
-    assert [h.name for h in lviv] == ["Other"]
-    assert {h.name for h in everything} == {"Grand", "Other"}
+    assert [h.name for h in lviv.items] == ["Other"]
+    assert {h.name for h in everything.items} == {"Grand", "Other"}
 
 
 async def test_list_uses_cache(
     hotel_service: HotelService, hotel: Hotel, cache: FakeCache, db: FakeDatabase
 ) -> None:
-    await hotel_service.search(HotelFilters(city="Kyiv"))
+    await hotel_service.search(HotelFilters(city="Kyiv"), PAGE)
     db.hotels.rows.clear()  # if the DB were read again, the result would be empty
 
-    cached = await hotel_service.search(HotelFilters(city="Kyiv"))
+    cached = await hotel_service.search(HotelFilters(city="Kyiv"), PAGE)
 
-    assert [h.name for h in cached] == ["Grand"]
-    assert cache.ttls[hotel_list_key(HotelFilters(city="Kyiv"))] == 300
+    assert [h.name for h in cached.items] == ["Grand"]
+    assert cache.ttls[hotel_list_key(HotelFilters(city="Kyiv"), PAGE)] == 300
 
 
 async def test_create_invalidates_list_cache(
     hotel_service: HotelService, user: User, hotel: Hotel
 ) -> None:
-    assert len(await hotel_service.search(HotelFilters())) == 1
+    assert (await hotel_service.search(HotelFilters(), PAGE)).total == 1
     await hotel_service.create(user.id, hotel_data())
-    assert len(await hotel_service.search(HotelFilters())) == 2
+    assert (await hotel_service.search(HotelFilters(), PAGE)).total == 2
 
 
 async def test_get_hotel_and_cache(
@@ -80,18 +83,19 @@ async def test_get_missing_hotel(hotel_service: HotelService) -> None:
 async def test_list_owned(
     hotel_service: HotelService, hotel: Hotel, user: User, other_user: User
 ) -> None:
-    assert [h.id for h in await hotel_service.list_owned(user.id)] == [hotel.id]
-    assert await hotel_service.list_owned(other_user.id) == []
+    assert [h.id for h in (await hotel_service.list_owned(user.id, PAGE)).items] == [hotel.id]
+    assert (await hotel_service.list_owned(other_user.id, PAGE)).total == 0
 
 
 async def test_list_rooms(hotel_service: HotelService, hotel: Hotel, room: Room) -> None:
-    rooms = await hotel_service.list_rooms(hotel.id)
-    assert [r.id for r in rooms] == [room.id]
+    rooms = await hotel_service.list_rooms(hotel.id, PAGE)
+    assert [r.id for r in rooms.items] == [room.id]
+    assert rooms.total == 1
 
 
 async def test_list_rooms_of_missing_hotel(hotel_service: HotelService) -> None:
     with pytest.raises(NotFoundError):
-        await hotel_service.list_rooms(404)
+        await hotel_service.list_rooms(404, PAGE)
 
 
 async def test_update_hotel(
@@ -138,12 +142,48 @@ async def test_delete_soft_deletes_hotel_and_rooms(
     db: FakeDatabase,
     cache: FakeCache,
 ) -> None:
-    await hotel_service.list_rooms(hotel.id)  # warm the cache
+    await hotel_service.list_rooms(hotel.id, PAGE)  # warm the cache
 
     await hotel_service.delete(user.id, hotel.id)
 
     assert db.hotels.rows[hotel.id].is_active is False
     assert db.rooms.rows[room.id].is_active is False
-    assert hotel_rooms_key(hotel.id) not in cache.data
+    assert not any(k.startswith(hotel_rooms_prefix(hotel.id)) for k in cache.data)
     with pytest.raises(NotFoundError):
         await hotel_service.get(hotel.id)
+
+
+async def test_search_paginates(hotel_service: HotelService, user: User) -> None:
+    for i in range(5):
+        await hotel_service.create(user.id, hotel_data(name=f"H{i}"))
+
+    first = await hotel_service.search(HotelFilters(), Pagination(limit=2, offset=0))
+    last = await hotel_service.search(HotelFilters(), Pagination(limit=2, offset=4))
+
+    assert [h.name for h in first.items] == ["H0", "H1"]
+    assert first.total == 5
+    assert [h.name for h in last.items] == ["H4"]
+
+
+async def test_each_page_is_cached_separately(
+    hotel_service: HotelService, hotel: Hotel, cache: FakeCache
+) -> None:
+    await hotel_service.search(HotelFilters(), Pagination(limit=1, offset=0))
+    await hotel_service.search(HotelFilters(), Pagination(limit=1, offset=1))
+    assert hotel_list_key(HotelFilters(), Pagination(limit=1, offset=0)) in cache.data
+    assert hotel_list_key(HotelFilters(), Pagination(limit=1, offset=1)) in cache.data
+
+
+async def test_rooms_page_cache(
+    hotel_service: HotelService, hotel: Hotel, room: Room, cache: FakeCache
+) -> None:
+    await hotel_service.list_rooms(hotel.id, PAGE)
+    assert hotel_rooms_key(hotel.id, PAGE) in cache.data
+    cached = await hotel_service.list_rooms(hotel.id, PAGE)
+    assert [r.id for r in cached.items] == [room.id]
+
+
+@pytest.mark.parametrize(("limit", "offset"), [(0, 0), (101, 0), (10, -1)])
+def test_pagination_bounds(limit: int, offset: int) -> None:
+    with pytest.raises(ValidationError):
+        Pagination(limit=limit, offset=offset)

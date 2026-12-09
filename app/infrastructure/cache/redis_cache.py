@@ -12,6 +12,10 @@ class RedisCache:
     def __init__(self, client: redis.Redis) -> None:
         self._client = client
 
+    @property
+    def client(self) -> redis.Redis:
+        return self._client
+
     @classmethod
     def from_url(cls, url: str) -> RedisCache:
         return cls(redis.from_url(url, decode_responses=True))

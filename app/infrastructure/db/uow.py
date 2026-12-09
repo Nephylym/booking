@@ -10,6 +10,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.application.ports import (
     BookingRepository,
     HotelRepository,
+    OutboxRepository,
     RoomRepository,
     UserRepository,
 )
@@ -17,6 +18,7 @@ from app.domain.exceptions import AlreadyExistsError
 from app.infrastructure.db.repositories import (
     SqlBookingRepository,
     SqlHotelRepository,
+    SqlOutboxRepository,
     SqlRoomRepository,
     SqlUserRepository,
 )
@@ -35,6 +37,7 @@ class SqlUnitOfWork:
         self.hotels: HotelRepository = SqlHotelRepository(self._session)
         self.rooms: RoomRepository = SqlRoomRepository(self._session)
         self.bookings: BookingRepository = SqlBookingRepository(self._session)
+        self.outbox: OutboxRepository = SqlOutboxRepository(self._session)
         return self
 
     async def __aexit__(

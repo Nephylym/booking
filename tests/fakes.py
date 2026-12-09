@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime, time
 from types import TracebackType
 from typing import Any, Protocol, Self
 
+from app.application.dto import AvailabilityQuery, Page, Pagination
+from app.application.outbox import OutboxMessage
 from app.application.ports import (
     BookingRepository,
     HotelRepository,
+    OutboxRepository,
     RoomRepository,
     UserRepository,
 )
@@ -46,6 +48,10 @@ class _Table[T: _HasId]:
         return [copy.deepcopy(row) for row in self.rows.values()]
 
 
+def _page[T](items: list[T], page: Pagination) -> Page[T]:
+    return Page.of(items[page.offset : page.offset + page.limit], len(items), page)
+
+
 class FakeDatabase:
     """Shared state for all FakeUnitOfWork instances in a test."""
 
@@ -54,6 +60,7 @@ class FakeDatabase:
         self.hotels: _Table[Hotel] = _Table()
         self.rooms: _Table[Room] = _Table()
         self.bookings: _Table[Booking] = _Table()
+        self.outbox: _Table[OutboxMessage] = _Table()
 
 
 class FakeUserRepository:
@@ -90,20 +97,25 @@ class FakeHotelRepository:
     async def get_by_name(self, name: str) -> Hotel | None:
         return next((h for h in self._t.all() if h.name == name), None)
 
-    async def search(self, filters: dict[str, Any]) -> Sequence[Hotel]:
-        return [
+    async def search(self, filters: dict[str, Any], page: Pagination) -> Page[Hotel]:
+        hotels = [
             h
             for h in self._t.all()
             if h.is_active and all(getattr(h, k) == v for k, v in filters.items())
         ]
+        return _page(hotels, page)
 
-    async def list_by_owner(self, owner_id: int) -> Sequence[Hotel]:
-        return [h for h in self._t.all() if h.is_active and h.owner_id == owner_id]
+    async def list_by_owner(self, owner_id: int, page: Pagination) -> Page[Hotel]:
+        return _page([h for h in self._t.all() if h.is_active and h.owner_id == owner_id], page)
 
 
 class FakeRoomRepository:
-    def __init__(self, table: _Table[Room]) -> None:
+    def __init__(
+        self, table: _Table[Room], hotels: _Table[Hotel], bookings: _Table[Booking]
+    ) -> None:
         self._t = table
+        self._hotels = hotels
+        self._bookings = bookings
 
     async def add(self, room: Room) -> Room:
         return self._t.save(room)
@@ -115,8 +127,39 @@ class FakeRoomRepository:
         room = self._t.find(room_id)
         return room if room and room.is_active else None
 
-    async def list_by_hotel(self, hotel_id: int) -> Sequence[Room]:
-        return [r for r in self._t.all() if r.is_active and r.hotel_id == hotel_id]
+    async def list_by_hotel(self, hotel_id: int, page: Pagination) -> Page[Room]:
+        return _page([r for r in self._t.all() if r.is_active and r.hotel_id == hotel_id], page)
+
+    async def deactivate_by_hotel(self, hotel_id: int) -> None:
+        for room in self._t.all():
+            if room.hotel_id == hotel_id:
+                room.is_active = False
+                self._t.save(room)
+
+    async def search_available(self, query: AvailabilityQuery, page: Pagination) -> Page[Room]:
+        period = StayPeriod(query.date_from, query.date_to)
+        hotels = {h.id: h for h in self._hotels.all() if h.is_active}
+        busy = {
+            b.room_id for b in self._bookings.all() if b.is_active and b.period.overlaps(period)
+        }
+
+        def matches(room: Room) -> bool:
+            hotel = hotels.get(room.hotel_id)
+            return (
+                room.is_active
+                and hotel is not None
+                and room.id not in busy
+                and room.adults >= query.adults
+                and room.children >= query.children
+                and (query.country is None or hotel.country == query.country)
+                and (query.city is None or hotel.city == query.city)
+                and (query.hotel_id is None or room.hotel_id == query.hotel_id)
+                and (query.min_price is None or room.price >= query.min_price)
+                and (query.max_price is None or room.price <= query.max_price)
+            )
+
+        rooms = sorted(filter(matches, self._t.all()), key=lambda r: (r.price, r.id or 0))
+        return _page(rooms, page)
 
 
 class FakeBookingRepository:
@@ -133,14 +176,30 @@ class FakeBookingRepository:
         booking = self._t.find(booking_id)
         return booking if booking and booking.is_active else None
 
-    async def list_by_user(self, user_id: int) -> Sequence[Booking]:
-        return [b for b in self._t.all() if b.is_active and b.user_id == user_id]
+    async def list_by_user(self, user_id: int, page: Pagination) -> Page[Booking]:
+        bookings = [b for b in self._t.all() if b.is_active and b.user_id == user_id]
+        return _page(sorted(bookings, key=lambda b: (b.date_from, b.id or 0)), page)
 
     async def has_overlap(self, room_id: int, period: StayPeriod) -> bool:
         return any(
             b.is_active and b.room_id == room_id and b.period.overlaps(period)
             for b in self._t.all()
         )
+
+
+class FakeOutboxRepository:
+    def __init__(self, table: _Table[OutboxMessage]) -> None:
+        self._t = table
+
+    async def add(self, message: OutboxMessage) -> OutboxMessage:
+        return self._t.save(message)
+
+    async def update(self, message: OutboxMessage) -> OutboxMessage:
+        return self._t.save(message)
+
+    async def fetch_pending(self, limit: int, max_attempts: int) -> list[OutboxMessage]:
+        pending = [m for m in self._t.all() if m.processed_at is None and m.attempts < max_attempts]
+        return sorted(pending, key=lambda m: m.id or 0)[:limit]
 
 
 class FakeUnitOfWork:
@@ -154,8 +213,11 @@ class FakeUnitOfWork:
         self._staged = copy.deepcopy(self._db)
         self.users: UserRepository = FakeUserRepository(self._staged.users)
         self.hotels: HotelRepository = FakeHotelRepository(self._staged.hotels)
-        self.rooms: RoomRepository = FakeRoomRepository(self._staged.rooms)
+        self.rooms: RoomRepository = FakeRoomRepository(
+            self._staged.rooms, self._staged.hotels, self._staged.bookings
+        )
         self.bookings: BookingRepository = FakeBookingRepository(self._staged.bookings)
+        self.outbox: OutboxRepository = FakeOutboxRepository(self._staged.outbox)
         return self
 
     async def __aexit__(
@@ -196,6 +258,30 @@ class FakeCache:
             del self.data[key]
 
 
+class FakeRateLimiter:
+    """Counts attempts in memory; `expired()` simulates the window ending."""
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+        self.windows: dict[str, int] = {}
+
+    async def attempts(self, key: str) -> int:
+        return self.counts.get(key, 0)
+
+    async def hit(self, key: str, window_seconds: int) -> int:
+        self.counts[key] = self.counts.get(key, 0) + 1
+        self.windows.setdefault(key, window_seconds)
+        return self.counts[key]
+
+    async def reset(self, key: str) -> None:
+        self.counts.pop(key, None)
+        self.windows.pop(key, None)
+
+    def expire_all(self) -> None:
+        self.counts.clear()
+        self.windows.clear()
+
+
 class FakePasswordHasher:
     async def hash(self, password: str) -> str:
         return f"hashed:{password}"
@@ -205,32 +291,34 @@ class FakePasswordHasher:
 
 
 class FakeTokenService:
-    """Readable tokens like `access:1:0:3`; the counter keeps every token unique."""
+    """Opaque tokens (`tok-1`, `tok-2`, ...) mapped to their payloads."""
 
     access_ttl_seconds = 900
     refresh_ttl_seconds = 604_800
 
     def __init__(self) -> None:
-        self._counter = 0
+        self.issued: dict[str, dict[str, Any]] = {}
 
-    def _next(self) -> int:
-        self._counter += 1
-        return self._counter
+    def _issue(self, payload: dict[str, Any]) -> str:
+        token = f"tok-{len(self.issued) + 1}"
+        self.issued[token] = payload
+        return token
 
-    def create_access_token(self, user_id: int, is_superuser: bool) -> str:
-        return f"access:{user_id}:{int(is_superuser)}:{self._next()}"
+    def create_access_token(self, user_id: int, is_superuser: bool, session_id: str) -> str:
+        return self._issue(
+            {"sub": str(user_id), "superuser": is_superuser, "sid": session_id, "type": "access"}
+        )
 
-    def create_refresh_token(self, user_id: int) -> str:
-        return f"refresh:{user_id}:0:{self._next()}"
+    def create_refresh_token(self, user_id: int, session_id: str, token_id: str) -> str:
+        return self._issue(
+            {"sub": str(user_id), "sid": session_id, "jti": token_id, "type": "refresh"}
+        )
 
     def decode(self, token: str, expected_type: str) -> dict[str, Any]:
-        try:
-            token_type, user_id, superuser, _ = token.split(":")
-        except ValueError as exc:
-            raise AuthenticationError("Could not validate credentials") from exc
-        if token_type != expected_type:
+        payload = self.issued.get(token)
+        if payload is None or payload["type"] != expected_type:
             raise AuthenticationError("Could not validate credentials")
-        return {"sub": user_id, "superuser": superuser == "1", "type": token_type}
+        return dict(payload)
 
 
 @dataclass
@@ -248,7 +336,7 @@ class FakeNotifier:
     sent: list[SentNotification] = field(default_factory=list)
     fail: bool = False
 
-    def booking_confirmed(self, **kwargs: Any) -> None:
+    async def booking_confirmed(self, **kwargs: Any) -> None:
         if self.fail:
             raise ConnectionError("broker is down")
         self.sent.append(SentNotification(**kwargs))
@@ -260,3 +348,6 @@ class FixedClock:
 
     def today(self) -> date:
         return self.current
+
+    def now(self) -> datetime:
+        return datetime.combine(self.current, time(12, 0), tzinfo=UTC)

@@ -135,8 +135,11 @@ class Booking:
             total_price=price,
         )
 
-    def cancel(self, user: User) -> None:
+    def cancel(self, user: User, today: date) -> None:
+        """Cancel and refund. Only possible before the check-in day."""
         if not self.is_active:
             raise ValidationError("Booking is already cancelled")
+        if self.date_from <= today:
+            raise ValidationError("Cannot cancel a booking that has already started")
         self.is_active = False
         user.refund(self.total_price)

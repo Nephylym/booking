@@ -23,6 +23,15 @@ services:
     <<: *app
     ports:
       - "8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -34,6 +43,25 @@ services:
   celery_worker:
     <<: *app
     command: celery -A app.infrastructure.notifications.celery_app worker --loglevel=info
+
+  outbox_relay:
+    <<: *app
+    command: python -m app.infrastructure.outbox_worker
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis_celery:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["monitoring"]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - api
 
   db:
     image: postgres:16-alpine

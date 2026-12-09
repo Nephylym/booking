@@ -9,6 +9,7 @@ from app.domain.exceptions import (
     NotFoundError,
     PermissionDeniedError,
     RoomUnavailableError,
+    TooManyRequestsError,
     ValidationError,
 )
 
@@ -20,6 +21,7 @@ STATUS_BY_ERROR: dict[type[DomainError], int] = {
     AuthenticationError: status.HTTP_401_UNAUTHORIZED,
     InsufficientPointsError: status.HTTP_402_PAYMENT_REQUIRED,
     ValidationError: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    TooManyRequestsError: status.HTTP_429_TOO_MANY_REQUESTS,
 }
 
 
@@ -29,7 +31,11 @@ async def domain_error_handler(request: Request, exc: Exception) -> JSONResponse
         (code for err, code in STATUS_BY_ERROR.items() if isinstance(exc, err)),
         status.HTTP_400_BAD_REQUEST,
     )
-    headers = {"WWW-Authenticate": "Bearer"} if isinstance(exc, AuthenticationError) else None
+    headers: dict[str, str] | None = None
+    if isinstance(exc, AuthenticationError):
+        headers = {"WWW-Authenticate": "Bearer"}
+    elif isinstance(exc, TooManyRequestsError):
+        headers = {"Retry-After": str(exc.retry_after_seconds)}
     return JSONResponse({"detail": exc.message}, status_code=status_code, headers=headers)
 
 

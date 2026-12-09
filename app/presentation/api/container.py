@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 
 from app.application.ports import (
-    BookingNotifier,
     Cache,
     Clock,
     PasswordHasher,
+    RateLimiter,
     TokenService,
     UnitOfWork,
 )
@@ -21,5 +21,7 @@ class Container:
     cache: Cache
     hasher: PasswordHasher
     tokens: TokenService
-    notifier: BookingNotifier
     clock: Clock
+    rate_limiter: RateLimiter
+    # Named dependency checks for /health/ready; each raises if the dependency is down.
+    readiness_checks: dict[str, Callable[[], Awaitable[object]]] = field(default_factory=dict)

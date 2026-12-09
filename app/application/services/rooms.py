@@ -2,17 +2,51 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 
-from app.application.dto import CreateRoom, UpdateRoom
-from app.application.ports import Cache, UnitOfWork
-from app.application.services.hotels import hotel_rooms_key
-from app.domain.entities import Room
+from app.application.dto import (
+    AvailabilityQuery,
+    AvailableRoom,
+    CreateRoom,
+    Page,
+    Pagination,
+    UpdateRoom,
+)
+from app.application.ports import Cache, Clock, UnitOfWork
+from app.application.services.hotels import hotel_rooms_prefix
+from app.domain.entities import Room, StayPeriod
 from app.domain.exceptions import NotFoundError, PermissionDeniedError
 
 
 class RoomService:
-    def __init__(self, uow: UnitOfWork, cache: Cache) -> None:
+    def __init__(self, uow: UnitOfWork, cache: Cache, clock: Clock) -> None:
         self._uow = uow
         self._cache = cache
+        self._clock = clock
+
+    async def search_available(
+        self, query: AvailabilityQuery, page: Pagination
+    ) -> Page[AvailableRoom]:
+        """Rooms that fit the guests and are free for every night of the stay."""
+        period = StayPeriod(query.date_from, query.date_to)
+        period.ensure_not_in_past(self._clock.today())
+
+        async with self._uow as uow:
+            rooms = await uow.rooms.search_available(query, page)
+
+        items = [
+            AvailableRoom(
+                id=room.id,  # type: ignore[arg-type]  # persisted rooms always have an id
+                hotel_id=room.hotel_id,
+                room_number=room.room_number,
+                adults=room.adults,
+                children=room.children,
+                bed=room.bed,
+                price=room.price,
+                total_days=period.nights,
+                total_price=room.price_for(period),
+            )
+            for room in rooms.items
+        ]
+        return Page(items=items, total=rooms.total, limit=rooms.limit, offset=rooms.offset)
 
     async def get(self, room_id: int) -> Room:
         async with self._uow as uow:
@@ -27,7 +61,7 @@ class RoomService:
             room = await uow.rooms.add(Room(**asdict(data)))
             await uow.commit()
 
-        await self._cache.delete(hotel_rooms_key(data.hotel_id))
+        await self._cache.delete_prefix(hotel_rooms_prefix(data.hotel_id))
         return room
 
     async def update(self, owner_id: int, room_id: int, data: UpdateRoom) -> Room:
@@ -39,7 +73,7 @@ class RoomService:
             room = await uow.rooms.update(replace(room, **data.changes()))
             await uow.commit()
 
-        await self._cache.delete(hotel_rooms_key(room.hotel_id))
+        await self._cache.delete_prefix(hotel_rooms_prefix(room.hotel_id))
         return room
 
     async def delete(self, owner_id: int, room_id: int) -> None:
@@ -52,7 +86,7 @@ class RoomService:
             await uow.rooms.update(room)
             await uow.commit()
 
-        await self._cache.delete(hotel_rooms_key(room.hotel_id))
+        await self._cache.delete_prefix(hotel_rooms_prefix(room.hotel_id))
 
     @staticmethod
     async def _ensure_hotel_owner(uow: UnitOfWork, hotel_id: int, owner_id: int) -> None:

@@ -107,9 +107,20 @@ class TestBooking:
         period = StayPeriod(date(2030, 1, 1), date(2030, 1, 3))
         booking = Booking.create(make_room(price=100), user, period)
 
-        booking.cancel(user)
+        booking.cancel(user, today=date(2029, 12, 31))
 
         assert not booking.is_active
         assert user.points == 1000
         with pytest.raises(ValidationError):
-            booking.cancel(user)
+            booking.cancel(user, today=date(2029, 12, 31))
+
+    @pytest.mark.parametrize("today", [date(2030, 1, 1), date(2030, 1, 2), date(2030, 2, 1)])
+    def test_cannot_cancel_started_or_past_booking(self, today: date) -> None:
+        user = make_user(points=1000)
+        period = StayPeriod(date(2030, 1, 1), date(2030, 1, 3))
+        booking = Booking.create(make_room(price=100), user, period)
+
+        with pytest.raises(ValidationError):
+            booking.cancel(user, today=today)
+        assert booking.is_active
+        assert user.points == 800

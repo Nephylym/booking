@@ -1,19 +1,22 @@
 from fastapi import APIRouter, status
 
-from app.presentation.api.dependencies import BookingServiceDep, CurrentUserDep
+from app.presentation.api.dependencies import BookingServiceDep, CurrentUserDep, PaginationDep
 from app.presentation.api.schemas import (
     BookingCancelOut,
     BookingIn,
     BookingOut,
     BookingQuoteOut,
+    PageOut,
 )
 
 router = APIRouter(prefix="/bookings", tags=["Bookings"])
 
 
-@router.get("/my", response_model=list[BookingOut])
-async def list_my_bookings(current_user: CurrentUserDep, bookings: BookingServiceDep) -> object:
-    return await bookings.list_for_user(current_user.id)
+@router.get("/my", response_model=PageOut[BookingOut])
+async def list_my_bookings(
+    current_user: CurrentUserDep, page: PaginationDep, bookings: BookingServiceDep
+) -> object:
+    return await bookings.list_for_user(current_user.id, page)
 
 
 @router.post("/quote", response_model=BookingQuoteOut)

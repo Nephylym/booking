@@ -1,9 +1,26 @@
-from fastapi import APIRouter, status
+from typing import Annotated
 
-from app.presentation.api.dependencies import CurrentUserDep, RoomServiceDep
-from app.presentation.api.schemas import RoomCreateIn, RoomOut, RoomUpdateIn
+from fastapi import APIRouter, Query, status
+
+from app.presentation.api.dependencies import CurrentUserDep, PaginationDep, RoomServiceDep
+from app.presentation.api.schemas import (
+    AvailabilityIn,
+    AvailableRoomOut,
+    PageOut,
+    RoomCreateIn,
+    RoomOut,
+    RoomUpdateIn,
+)
 
 router = APIRouter(prefix="/rooms", tags=["Rooms"])
+
+
+@router.get("/available", response_model=PageOut[AvailableRoomOut])
+async def search_available_rooms(
+    query: Annotated[AvailabilityIn, Query()], page: PaginationDep, rooms: RoomServiceDep
+) -> object:
+    """Rooms free for the whole stay that fit the guests, cheapest first."""
+    return await rooms.search_available(query.to_dto(), page)
 
 
 @router.get("/{room_id}", response_model=RoomOut)

@@ -1,20 +1,15 @@
 from __future__ import annotations
 
-import logging
-from collections.abc import Sequence
-
-from app.application.dto import BookingQuote, BookingRequest
-from app.application.ports import BookingNotifier, Clock, UnitOfWork
+from app.application.dto import BookingQuote, BookingRequest, Page, Pagination
+from app.application.outbox import BOOKING_CONFIRMED, OutboxMessage
+from app.application.ports import Clock, UnitOfWork
 from app.domain.entities import Booking, StayPeriod
 from app.domain.exceptions import NotFoundError, RoomUnavailableError
 
-logger = logging.getLogger(__name__)
-
 
 class BookingService:
-    def __init__(self, uow: UnitOfWork, notifier: BookingNotifier, clock: Clock) -> None:
+    def __init__(self, uow: UnitOfWork, clock: Clock) -> None:
         self._uow = uow
-        self._notifier = notifier
         self._clock = clock
 
     def _period(self, request: BookingRequest) -> StayPeriod:
@@ -37,9 +32,9 @@ class BookingService:
             total_price=room.price_for(period),
         )
 
-    async def list_for_user(self, user_id: int) -> Sequence[Booking]:
+    async def list_for_user(self, user_id: int, page: Pagination) -> Page[Booking]:
         async with self._uow as uow:
-            return await uow.bookings.list_by_user(user_id)
+            return await uow.bookings.list_by_user(user_id, page)
 
     async def create(self, user_id: int, request: BookingRequest) -> Booking:
         period = self._period(request)
@@ -58,20 +53,23 @@ class BookingService:
             booking = Booking.create(room=room, user=user, period=period)
             booking = await uow.bookings.add(booking)
             await uow.users.update(user)
-            await uow.commit()
-
-        assert booking.id is not None
-        try:
-            self._notifier.booking_confirmed(
-                email=user.email,
-                booking_id=booking.id,
-                room_number=room.room_number,
-                date_from=booking.date_from,
-                date_to=booking.date_to,
-                total_price=booking.total_price,
+            assert booking.id is not None
+            # Saved in the same transaction: the email goes out only if the booking does.
+            await uow.outbox.add(
+                OutboxMessage(
+                    topic=BOOKING_CONFIRMED,
+                    payload={
+                        "email": user.email,
+                        "booking_id": booking.id,
+                        "room_number": room.room_number,
+                        "date_from": booking.date_from.isoformat(),
+                        "date_to": booking.date_to.isoformat(),
+                        "total_price": booking.total_price,
+                    },
+                    created_at=self._clock.now(),
+                )
             )
-        except Exception:  # the booking is saved; a failed email must not undo it
-            logger.exception("Failed to queue confirmation for booking %s", booking.id)
+            await uow.commit()
         return booking
 
     async def cancel(self, user_id: int, booking_id: int) -> Booking:
@@ -85,7 +83,7 @@ class BookingService:
             if user is None:
                 raise NotFoundError("User not found")
 
-            booking.cancel(user)
+            booking.cancel(user, today=self._clock.today())
             await uow.bookings.update(booking)
             await uow.users.update(user)
             await uow.commit()

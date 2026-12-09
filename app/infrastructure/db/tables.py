@@ -1,7 +1,10 @@
 """SQLModel table definitions. Only the infrastructure layer knows about them."""
 
-from datetime import date
+from datetime import date, datetime
+from typing import Any
 
+from sqlalchemy import Column, DateTime, Index
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
 
@@ -57,3 +60,25 @@ class BookingTable(SQLModel, table=True):
     total_days: int
     total_price: int
     is_active: bool = True
+
+
+class OutboxTable(SQLModel, table=True):
+    __tablename__ = "outbox_messages"
+    __table_args__ = (
+        # The relay only ever scans undelivered messages in id order.
+        Index(
+            "ix_outbox_messages_pending",
+            "id",
+            postgresql_where="processed_at IS NULL",
+        ),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    topic: str = Field(index=True)
+    payload: dict[str, Any] = Field(sa_column=Column(JSONB, nullable=False))
+    created_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    processed_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    attempts: int = 0
+    last_error: str | None = None

@@ -7,6 +7,7 @@ import jwt
 import pytest
 
 from app.domain.exceptions import AuthenticationError
+from app.infrastructure.cache.rate_limiter import RedisRateLimiter
 from app.infrastructure.cache.redis_cache import RedisCache
 from app.infrastructure.notifications.email import build_booking_email, send_email
 from app.infrastructure.security.passwords import Argon2PasswordHasher
@@ -19,16 +20,19 @@ class TestJwtTokenService:
     service = JwtTokenService(SECRET, access_minutes=15, refresh_days=7)
 
     def test_access_token_round_trip(self) -> None:
-        token = self.service.create_access_token(5, is_superuser=True)
+        token = self.service.create_access_token(5, is_superuser=True, session_id="s1")
         payload = self.service.decode(token, expected_type="access")
         assert payload["sub"] == "5"
         assert payload["superuser"] is True
+        assert payload["sid"] == "s1"
 
-    def test_refresh_tokens_are_unique(self) -> None:
-        assert self.service.create_refresh_token(1) != self.service.create_refresh_token(1)
+    def test_refresh_token_carries_session_and_id(self) -> None:
+        token = self.service.create_refresh_token(1, session_id="s1", token_id="t1")
+        payload = self.service.decode(token, expected_type="refresh")
+        assert (payload["sid"], payload["jti"]) == ("s1", "t1")
 
     def test_wrong_type_rejected(self) -> None:
-        token = self.service.create_refresh_token(1)
+        token = self.service.create_refresh_token(1, "s1", "t1")
         with pytest.raises(AuthenticationError):
             self.service.decode(token, expected_type="access")
 
@@ -42,7 +46,7 @@ class TestJwtTokenService:
             self.service.decode(expired, expected_type="access")
 
     def test_foreign_signature_rejected(self) -> None:
-        other = JwtTokenService("x" * 32, 15, 7).create_access_token(1, False)
+        other = JwtTokenService("x" * 32, 15, 7).create_access_token(1, False, "s1")
         with pytest.raises(AuthenticationError):
             self.service.decode(other, expected_type="access")
 
@@ -122,3 +126,32 @@ def test_send_email_uses_smtp() -> None:
     server.starttls.assert_called_once()
     server.login.assert_called_once_with("a@example.com", "p")
     server.send_message.assert_called_once_with(message)
+
+
+class TestRedisRateLimiter:
+    async def test_attempts_and_reset(self) -> None:
+        client = MagicMock()
+        client.get = AsyncMock(side_effect=["3", None])
+        client.delete = AsyncMock()
+        limiter = RedisRateLimiter(client)
+
+        assert await limiter.attempts("login:email:a") == 3
+        assert await limiter.attempts("login:email:b") == 0
+        await limiter.reset("login:email:a")
+
+        client.get.assert_any_await("ratelimit:login:email:a")
+        client.delete.assert_awaited_once_with("ratelimit:login:email:a")
+
+    async def test_hit_increments_and_sets_window_once(self) -> None:
+        pipe = MagicMock()
+        pipe.execute = AsyncMock(return_value=[2, False])
+        pipe.__aenter__ = AsyncMock(return_value=pipe)
+        pipe.__aexit__ = AsyncMock(return_value=None)
+        client = MagicMock()
+        client.pipeline.return_value = pipe
+
+        count = await RedisRateLimiter(client).hit("k", window_seconds=900)
+
+        assert count == 2
+        pipe.incr.assert_called_once_with("ratelimit:k")
+        pipe.expire.assert_called_once_with("ratelimit:k", 900, nx=True)
