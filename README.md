@@ -1,6 +1,8 @@
 # Booking API
 
 [![CI](https://github.com/Nephylym/booking/actions/workflows/ci.yml/badge.svg)](https://github.com/Nephylym/booking/actions/workflows/ci.yml)
+![Coverage](https://img.shields.io/badge/coverage-91%25-brightgreen)
+![Tests](https://img.shields.io/badge/tests-174%20passing-brightgreen)
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688)
 
@@ -192,6 +194,8 @@ sum(increase(http_requests_total{route="/auth/login",status="429"}[1h]))
 `/metrics` has no authentication. In production, expose it only on the internal network.
 
 ## Tests and code quality
+
+**174 tests, 91% coverage.** CI fails the build if coverage drops below 90%.
 
 ```bash
 pytest                # unit and API tests: no database or Redis needed

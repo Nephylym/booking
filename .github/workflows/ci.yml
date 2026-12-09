@@ -75,4 +75,4 @@ jobs:
           alembic check
 
       - name: All tests with coverage
-        run: pytest --cov --cov-report=term
+        run: pytest --cov --cov-report=term --cov-fail-under=90
