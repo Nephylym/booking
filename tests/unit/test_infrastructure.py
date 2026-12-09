@@ -7,6 +7,7 @@ import jwt
 import pytest
 
 from app.domain.exceptions import AuthenticationError
+from app.infrastructure.cache.rate_limiter import RedisRateLimiter
 from app.infrastructure.cache.redis_cache import RedisCache
 from app.infrastructure.notifications.email import build_booking_email, send_email
 from app.infrastructure.security.passwords import Argon2PasswordHasher
@@ -122,3 +123,32 @@ def test_send_email_uses_smtp() -> None:
     server.starttls.assert_called_once()
     server.login.assert_called_once_with("a@example.com", "p")
     server.send_message.assert_called_once_with(message)
+
+
+class TestRedisRateLimiter:
+    async def test_attempts_and_reset(self) -> None:
+        client = MagicMock()
+        client.get = AsyncMock(side_effect=["3", None])
+        client.delete = AsyncMock()
+        limiter = RedisRateLimiter(client)
+
+        assert await limiter.attempts("login:email:a") == 3
+        assert await limiter.attempts("login:email:b") == 0
+        await limiter.reset("login:email:a")
+
+        client.get.assert_any_await("ratelimit:login:email:a")
+        client.delete.assert_awaited_once_with("ratelimit:login:email:a")
+
+    async def test_hit_increments_and_sets_window_once(self) -> None:
+        pipe = MagicMock()
+        pipe.execute = AsyncMock(return_value=[2, False])
+        pipe.__aenter__ = AsyncMock(return_value=pipe)
+        pipe.__aexit__ = AsyncMock(return_value=None)
+        client = MagicMock()
+        client.pipeline.return_value = pipe
+
+        count = await RedisRateLimiter(client).hit("k", window_seconds=900)
+
+        assert count == 2
+        pipe.incr.assert_called_once_with("ratelimit:k")
+        pipe.expire.assert_called_once_with("ratelimit:k", 900, nx=True)

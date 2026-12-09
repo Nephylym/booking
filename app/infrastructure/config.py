@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     access_token_minutes: int = 15
     refresh_token_days: int = 7
 
+    log_level: str = "INFO"
+
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587
     email_sender: str = ""

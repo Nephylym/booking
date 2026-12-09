@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
 
-from app.application.dto import BookingQuote, BookingRequest
+from app.application.dto import BookingQuote, BookingRequest, Page, Pagination
 from app.application.ports import BookingNotifier, Clock, UnitOfWork
 from app.domain.entities import Booking, StayPeriod
 from app.domain.exceptions import NotFoundError, RoomUnavailableError
@@ -37,9 +36,9 @@ class BookingService:
             total_price=room.price_for(period),
         )
 
-    async def list_for_user(self, user_id: int) -> Sequence[Booking]:
+    async def list_for_user(self, user_id: int, page: Pagination) -> Page[Booking]:
         async with self._uow as uow:
-            return await uow.bookings.list_by_user(user_id)
+            return await uow.bookings.list_by_user(user_id, page)
 
     async def create(self, user_id: int, request: BookingRequest) -> Booking:
         period = self._period(request)
@@ -85,7 +84,7 @@ class BookingService:
             if user is None:
                 raise NotFoundError("User not found")
 
-            booking.cancel(user)
+            booking.cancel(user, today=self._clock.today())
             await uow.bookings.update(booking)
             await uow.users.update(user)
             await uow.commit()

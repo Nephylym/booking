@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from types import TracebackType
 from typing import Any, Protocol, Self
 
+from app.application.dto import AvailabilityQuery, Page, Pagination
 from app.application.ports import (
     BookingRepository,
     HotelRepository,
@@ -44,6 +44,10 @@ class _Table[T: _HasId]:
 
     def all(self) -> list[T]:
         return [copy.deepcopy(row) for row in self.rows.values()]
+
+
+def _page[T](items: list[T], page: Pagination) -> Page[T]:
+    return Page.of(items[page.offset : page.offset + page.limit], len(items), page)
 
 
 class FakeDatabase:
@@ -90,20 +94,25 @@ class FakeHotelRepository:
     async def get_by_name(self, name: str) -> Hotel | None:
         return next((h for h in self._t.all() if h.name == name), None)
 
-    async def search(self, filters: dict[str, Any]) -> Sequence[Hotel]:
-        return [
+    async def search(self, filters: dict[str, Any], page: Pagination) -> Page[Hotel]:
+        hotels = [
             h
             for h in self._t.all()
             if h.is_active and all(getattr(h, k) == v for k, v in filters.items())
         ]
+        return _page(hotels, page)
 
-    async def list_by_owner(self, owner_id: int) -> Sequence[Hotel]:
-        return [h for h in self._t.all() if h.is_active and h.owner_id == owner_id]
+    async def list_by_owner(self, owner_id: int, page: Pagination) -> Page[Hotel]:
+        return _page([h for h in self._t.all() if h.is_active and h.owner_id == owner_id], page)
 
 
 class FakeRoomRepository:
-    def __init__(self, table: _Table[Room]) -> None:
+    def __init__(
+        self, table: _Table[Room], hotels: _Table[Hotel], bookings: _Table[Booking]
+    ) -> None:
         self._t = table
+        self._hotels = hotels
+        self._bookings = bookings
 
     async def add(self, room: Room) -> Room:
         return self._t.save(room)
@@ -115,8 +124,39 @@ class FakeRoomRepository:
         room = self._t.find(room_id)
         return room if room and room.is_active else None
 
-    async def list_by_hotel(self, hotel_id: int) -> Sequence[Room]:
-        return [r for r in self._t.all() if r.is_active and r.hotel_id == hotel_id]
+    async def list_by_hotel(self, hotel_id: int, page: Pagination) -> Page[Room]:
+        return _page([r for r in self._t.all() if r.is_active and r.hotel_id == hotel_id], page)
+
+    async def deactivate_by_hotel(self, hotel_id: int) -> None:
+        for room in self._t.all():
+            if room.hotel_id == hotel_id:
+                room.is_active = False
+                self._t.save(room)
+
+    async def search_available(self, query: AvailabilityQuery, page: Pagination) -> Page[Room]:
+        period = StayPeriod(query.date_from, query.date_to)
+        hotels = {h.id: h for h in self._hotels.all() if h.is_active}
+        busy = {
+            b.room_id for b in self._bookings.all() if b.is_active and b.period.overlaps(period)
+        }
+
+        def matches(room: Room) -> bool:
+            hotel = hotels.get(room.hotel_id)
+            return (
+                room.is_active
+                and hotel is not None
+                and room.id not in busy
+                and room.adults >= query.adults
+                and room.children >= query.children
+                and (query.country is None or hotel.country == query.country)
+                and (query.city is None or hotel.city == query.city)
+                and (query.hotel_id is None or room.hotel_id == query.hotel_id)
+                and (query.min_price is None or room.price >= query.min_price)
+                and (query.max_price is None or room.price <= query.max_price)
+            )
+
+        rooms = sorted(filter(matches, self._t.all()), key=lambda r: (r.price, r.id or 0))
+        return _page(rooms, page)
 
 
 class FakeBookingRepository:
@@ -133,8 +173,9 @@ class FakeBookingRepository:
         booking = self._t.find(booking_id)
         return booking if booking and booking.is_active else None
 
-    async def list_by_user(self, user_id: int) -> Sequence[Booking]:
-        return [b for b in self._t.all() if b.is_active and b.user_id == user_id]
+    async def list_by_user(self, user_id: int, page: Pagination) -> Page[Booking]:
+        bookings = [b for b in self._t.all() if b.is_active and b.user_id == user_id]
+        return _page(sorted(bookings, key=lambda b: (b.date_from, b.id or 0)), page)
 
     async def has_overlap(self, room_id: int, period: StayPeriod) -> bool:
         return any(
@@ -154,7 +195,9 @@ class FakeUnitOfWork:
         self._staged = copy.deepcopy(self._db)
         self.users: UserRepository = FakeUserRepository(self._staged.users)
         self.hotels: HotelRepository = FakeHotelRepository(self._staged.hotels)
-        self.rooms: RoomRepository = FakeRoomRepository(self._staged.rooms)
+        self.rooms: RoomRepository = FakeRoomRepository(
+            self._staged.rooms, self._staged.hotels, self._staged.bookings
+        )
         self.bookings: BookingRepository = FakeBookingRepository(self._staged.bookings)
         return self
 
@@ -194,6 +237,30 @@ class FakeCache:
     async def delete_prefix(self, prefix: str) -> None:
         for key in [k for k in self.data if k.startswith(prefix)]:
             del self.data[key]
+
+
+class FakeRateLimiter:
+    """Counts attempts in memory; `expired()` simulates the window ending."""
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+        self.windows: dict[str, int] = {}
+
+    async def attempts(self, key: str) -> int:
+        return self.counts.get(key, 0)
+
+    async def hit(self, key: str, window_seconds: int) -> int:
+        self.counts[key] = self.counts.get(key, 0) + 1
+        self.windows.setdefault(key, window_seconds)
+        return self.counts[key]
+
+    async def reset(self, key: str) -> None:
+        self.counts.pop(key, None)
+        self.windows.pop(key, None)
+
+    def expire_all(self) -> None:
+        self.counts.clear()
+        self.windows.clear()
 
 
 class FakePasswordHasher:

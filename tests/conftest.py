@@ -20,6 +20,7 @@ from tests.fakes import (
     FakeDatabase,
     FakeNotifier,
     FakePasswordHasher,
+    FakeRateLimiter,
     FakeTokenService,
     FakeUnitOfWork,
     FixedClock,
@@ -64,6 +65,11 @@ def clock() -> FixedClock:
 
 
 @pytest.fixture
+def rate_limiter() -> FakeRateLimiter:
+    return FakeRateLimiter()
+
+
+@pytest.fixture
 def container(
     uow_factory: Callable[[], FakeUnitOfWork],
     cache: FakeCache,
@@ -71,6 +77,7 @@ def container(
     tokens: FakeTokenService,
     notifier: FakeNotifier,
     clock: FixedClock,
+    rate_limiter: FakeRateLimiter,
 ) -> Container:
     return Container(
         uow_factory=uow_factory,
@@ -79,6 +86,7 @@ def container(
         tokens=tokens,
         notifier=notifier,
         clock=clock,
+        rate_limiter=rate_limiter,
     )
 
 
@@ -88,7 +96,7 @@ def container(
 @pytest.fixture
 def auth_service(container: Container) -> AuthService:
     c = container
-    return AuthService(c.uow_factory(), c.hasher, c.tokens, c.cache)
+    return AuthService(c.uow_factory(), c.hasher, c.tokens, c.cache, c.rate_limiter)
 
 
 @pytest.fixture
@@ -103,7 +111,7 @@ def hotel_service(container: Container) -> HotelService:
 
 @pytest.fixture
 def room_service(container: Container) -> RoomService:
-    return RoomService(container.uow_factory(), container.cache)
+    return RoomService(container.uow_factory(), container.cache, container.clock)
 
 
 @pytest.fixture

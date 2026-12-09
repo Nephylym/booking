@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
 from dataclasses import asdict, replace
+from typing import Any
 
-from app.application.dto import CreateHotel, HotelFilters, UpdateHotel
+from app.application.dto import CreateHotel, HotelFilters, Page, Pagination, UpdateHotel
 from app.application.ports import Cache, UnitOfWork
 from app.domain.entities import Hotel, Room
 from app.domain.exceptions import AlreadyExistsError, NotFoundError, PermissionDeniedError
@@ -19,12 +19,26 @@ def hotel_key(hotel_id: int) -> str:
     return f"hotel:{hotel_id}"
 
 
-def hotel_rooms_key(hotel_id: int) -> str:
-    return f"hotel_rooms:{hotel_id}"
+def hotel_rooms_prefix(hotel_id: int) -> str:
+    return f"hotel_rooms:{hotel_id}:"
 
 
-def hotel_list_key(filters: HotelFilters) -> str:
-    return HOTEL_LIST_PREFIX + json.dumps(filters.active(), sort_keys=True)
+def hotel_rooms_key(hotel_id: int, page: Pagination) -> str:
+    return f"{hotel_rooms_prefix(hotel_id)}{page.limit}:{page.offset}"
+
+
+def hotel_list_key(filters: HotelFilters, page: Pagination) -> str:
+    params = {**filters.active(), "limit": page.limit, "offset": page.offset}
+    return HOTEL_LIST_PREFIX + json.dumps(params, sort_keys=True)
+
+
+def _page_to_cache(page: Page[Hotel] | Page[Room]) -> dict[str, Any]:
+    return {
+        "items": [asdict(item) for item in page.items],
+        "total": page.total,
+        "limit": page.limit,
+        "offset": page.offset,
+    }
 
 
 class HotelService:
@@ -32,21 +46,26 @@ class HotelService:
         self._uow = uow
         self._cache = cache
 
-    async def search(self, filters: HotelFilters) -> list[Hotel]:
-        key = hotel_list_key(filters)
+    async def search(self, filters: HotelFilters, page: Pagination) -> Page[Hotel]:
+        key = hotel_list_key(filters, page)
         cached = await self._cache.get(key)
         if cached is not None:
-            return [Hotel(**item) for item in cached]
+            return Page(
+                items=[Hotel(**item) for item in cached["items"]],
+                total=cached["total"],
+                limit=cached["limit"],
+                offset=cached["offset"],
+            )
 
         async with self._uow as uow:
-            hotels = list(await uow.hotels.search(filters.active()))
+            result = await uow.hotels.search(filters.active(), page)
 
-        await self._cache.set(key, [asdict(h) for h in hotels], HOTEL_LIST_TTL)
-        return hotels
+        await self._cache.set(key, _page_to_cache(result), HOTEL_LIST_TTL)
+        return result
 
-    async def list_owned(self, owner_id: int) -> Sequence[Hotel]:
+    async def list_owned(self, owner_id: int, page: Pagination) -> Page[Hotel]:
         async with self._uow as uow:
-            return await uow.hotels.list_by_owner(owner_id)
+            return await uow.hotels.list_by_owner(owner_id, page)
 
     async def get(self, hotel_id: int) -> Hotel:
         cached = await self._cache.get(hotel_key(hotel_id))
@@ -61,20 +80,24 @@ class HotelService:
         await self._cache.set(hotel_key(hotel_id), asdict(hotel), HOTEL_TTL)
         return hotel
 
-    async def list_rooms(self, hotel_id: int) -> list[Room]:
-        cached = await self._cache.get(hotel_rooms_key(hotel_id))
+    async def list_rooms(self, hotel_id: int, page: Pagination) -> Page[Room]:
+        key = hotel_rooms_key(hotel_id, page)
+        cached = await self._cache.get(key)
         if cached is not None:
-            return [Room(**item) for item in cached]
+            return Page(
+                items=[Room(**item) for item in cached["items"]],
+                total=cached["total"],
+                limit=cached["limit"],
+                offset=cached["offset"],
+            )
 
         async with self._uow as uow:
             if await uow.hotels.get(hotel_id) is None:
                 raise NotFoundError("Hotel not found")
-            rooms = list(await uow.rooms.list_by_hotel(hotel_id))
+            result = await uow.rooms.list_by_hotel(hotel_id, page)
 
-        await self._cache.set(
-            hotel_rooms_key(hotel_id), [asdict(r) for r in rooms], HOTEL_ROOMS_TTL
-        )
-        return rooms
+        await self._cache.set(key, _page_to_cache(result), HOTEL_ROOMS_TTL)
+        return result
 
     async def create(self, owner_id: int, data: CreateHotel) -> Hotel:
         async with self._uow as uow:
@@ -107,9 +130,7 @@ class HotelService:
             hotel = await self._get_owned(uow, hotel_id, owner_id)
             hotel.is_active = False
             await uow.hotels.update(hotel)
-            for room in await uow.rooms.list_by_hotel(hotel_id):
-                room.is_active = False
-                await uow.rooms.update(room)
+            await uow.rooms.deactivate_by_hotel(hotel_id)
             await uow.commit()
 
         await self._invalidate(hotel_id)
@@ -125,5 +146,5 @@ class HotelService:
 
     async def _invalidate(self, hotel_id: int) -> None:
         await self._cache.delete(hotel_key(hotel_id))
-        await self._cache.delete(hotel_rooms_key(hotel_id))
+        await self._cache.delete_prefix(hotel_rooms_prefix(hotel_id))
         await self._cache.delete_prefix(HOTEL_LIST_PREFIX)

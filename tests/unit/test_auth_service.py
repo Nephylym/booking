@@ -1,10 +1,20 @@
 import pytest
 
 from app.application.dto import RegisterUser
-from app.application.services.auth import AuthService, refresh_token_key
+from app.application.services.auth import (
+    LOGIN_MAX_FAILURES_PER_EMAIL,
+    LOGIN_MAX_FAILURES_PER_IP,
+    LOGIN_WINDOW_SECONDS,
+    AuthService,
+    refresh_token_key,
+)
 from app.domain.entities import User
-from app.domain.exceptions import AlreadyExistsError, AuthenticationError
-from tests.fakes import FakeCache, FakeDatabase
+from app.domain.exceptions import (
+    AlreadyExistsError,
+    AuthenticationError,
+    TooManyRequestsError,
+)
+from tests.fakes import FakeCache, FakeDatabase, FakeRateLimiter
 
 
 async def test_register_hashes_password_and_normalizes_email(
@@ -80,3 +90,62 @@ async def test_authenticate_rejects_refresh_token(auth_service: AuthService, use
     tokens = await auth_service.login("owner@example.com", "password1")
     with pytest.raises(AuthenticationError):
         auth_service.authenticate(tokens.refresh_token)
+
+
+# ---------- login rate limiting ----------
+
+
+async def test_login_blocked_after_too_many_failures(
+    auth_service: AuthService, user: User, rate_limiter: FakeRateLimiter
+) -> None:
+    for _ in range(LOGIN_MAX_FAILURES_PER_EMAIL):
+        with pytest.raises(AuthenticationError):
+            await auth_service.login("owner@example.com", "wrong")
+
+    # Even the correct password is refused while the window lasts.
+    with pytest.raises(TooManyRequestsError) as error:
+        await auth_service.login("owner@example.com", "password1")
+    assert error.value.retry_after_seconds == LOGIN_WINDOW_SECONDS
+
+    rate_limiter.expire_all()
+    assert await auth_service.login("owner@example.com", "password1")
+
+
+async def test_limit_is_case_insensitive(auth_service: AuthService, user: User) -> None:
+    for _ in range(LOGIN_MAX_FAILURES_PER_EMAIL):
+        with pytest.raises(AuthenticationError):
+            await auth_service.login("OWNER@example.com", "wrong")
+    with pytest.raises(TooManyRequestsError):
+        await auth_service.login("owner@example.com", "password1")
+
+
+async def test_successful_login_resets_email_counter(
+    auth_service: AuthService, user: User, rate_limiter: FakeRateLimiter
+) -> None:
+    for _ in range(LOGIN_MAX_FAILURES_PER_EMAIL - 1):
+        with pytest.raises(AuthenticationError):
+            await auth_service.login("owner@example.com", "wrong")
+
+    await auth_service.login("owner@example.com", "password1")
+
+    assert await rate_limiter.attempts("login:email:owner@example.com") == 0
+
+
+async def test_ip_limit_covers_many_emails(auth_service: AuthService, user: User) -> None:
+    for i in range(LOGIN_MAX_FAILURES_PER_IP):
+        with pytest.raises(AuthenticationError):
+            await auth_service.login(f"user{i}@example.com", "x", client_ip="10.0.0.1")
+
+    with pytest.raises(TooManyRequestsError):
+        await auth_service.login("owner@example.com", "password1", client_ip="10.0.0.1")
+    # Another IP is not affected.
+    assert await auth_service.login("owner@example.com", "password1", client_ip="10.0.0.2")
+
+
+async def test_unknown_email_failures_are_counted(
+    auth_service: AuthService, rate_limiter: FakeRateLimiter
+) -> None:
+    with pytest.raises(AuthenticationError):
+        await auth_service.login("ghost@example.com", "x")
+    assert await rate_limiter.attempts("login:email:ghost@example.com") == 1
+    assert rate_limiter.windows["login:email:ghost@example.com"] == LOGIN_WINDOW_SECONDS

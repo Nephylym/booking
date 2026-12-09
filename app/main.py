@@ -7,22 +7,30 @@ from fastapi import FastAPI
 
 from app.presentation.api.container import Container
 from app.presentation.api.errors import register_error_handlers
-from app.presentation.api.routers import auth, bookings, hotels, rooms, users
+from app.presentation.api.middleware import register_request_logging
+from app.presentation.api.routers import auth, bookings, health, hotels, rooms, users
 
 
 @asynccontextmanager
 async def production_lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Build real infrastructure (Postgres, Redis, Celery, JWT) for the app."""
+    from app.infrastructure.cache.rate_limiter import RedisRateLimiter
     from app.infrastructure.cache.redis_cache import RedisCache
     from app.infrastructure.clock import SystemClock
     from app.infrastructure.config import get_settings
-    from app.infrastructure.db.session import create_engine, create_session_factory
+    from app.infrastructure.db.session import (
+        create_engine,
+        create_session_factory,
+        ping_database,
+    )
     from app.infrastructure.db.uow import SqlUnitOfWork
+    from app.infrastructure.logging import configure_logging
     from app.infrastructure.notifications.notifier import CeleryBookingNotifier
     from app.infrastructure.security.passwords import Argon2PasswordHasher
     from app.infrastructure.security.tokens import JwtTokenService
 
     settings = get_settings()
+    configure_logging(settings.log_level)
     engine = create_engine(settings.database_url)
     session_factory = create_session_factory(engine)
     cache = RedisCache.from_url(settings.redis_cache_url)
@@ -39,6 +47,11 @@ async def production_lifespan(app: FastAPI) -> AsyncIterator[None]:
         ),
         notifier=CeleryBookingNotifier(),
         clock=SystemClock(),
+        rate_limiter=RedisRateLimiter(cache.client),
+        readiness_checks={
+            "database": lambda: ping_database(engine),
+            "redis": cache.ping,
+        },
     )
     try:
         yield
@@ -51,18 +64,15 @@ def create_app(container: Container | None = None) -> FastAPI:
     """Create the FastAPI app. Pass a container to run without real infrastructure."""
     app = FastAPI(
         title="Booking API",
-        version="2.0.0",
+        version="2.1.0",
         lifespan=None if container else production_lifespan,
     )
     if container is not None:
         app.state.container = container
 
     register_error_handlers(app)
-    for router in (auth.router, users.router, hotels.router, rooms.router, bookings.router):
-        app.include_router(router)
-
-    @app.get("/health", tags=["Health"])
-    async def health() -> dict[str, str]:
-        return {"status": "ok"}
+    register_request_logging(app)
+    for module in (health, auth, users, hotels, rooms, bookings):
+        app.include_router(module.router)
 
     return app

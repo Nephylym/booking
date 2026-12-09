@@ -6,6 +6,10 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Any
 
+from app.domain.exceptions import ValidationError
+
+MAX_PAGE_SIZE = 100
+
 
 def _changes(obj: object) -> dict[str, Any]:
     """Return only the fields that were provided (non-None)."""
@@ -114,5 +118,67 @@ class BookingQuote:
     room_id: int
     date_from: date
     date_to: date
+    total_days: int
+    total_price: int
+
+
+@dataclass(frozen=True, slots=True)
+class Pagination:
+    limit: int = 20
+    offset: int = 0
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.limit <= MAX_PAGE_SIZE:
+            raise ValidationError(f"limit must be between 1 and {MAX_PAGE_SIZE}")
+        if self.offset < 0:
+            raise ValidationError("offset cannot be negative")
+
+
+@dataclass(frozen=True, slots=True)
+class Page[T]:
+    items: list[T]
+    total: int
+    limit: int
+    offset: int
+
+    @classmethod
+    def of(cls, items: list[T], total: int, pagination: Pagination) -> Page[T]:
+        return cls(items=items, total=total, limit=pagination.limit, offset=pagination.offset)
+
+
+@dataclass(frozen=True, slots=True)
+class AvailabilityQuery:
+    """Search for rooms that are free for the whole stay and fit the guests."""
+
+    date_from: date
+    date_to: date
+    adults: int = 1
+    children: int = 0
+    country: str | None = None
+    city: str | None = None
+    hotel_id: int | None = None
+    min_price: int | None = None
+    max_price: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.adults < 1 or self.children < 0:
+            raise ValidationError("At least one adult is required")
+        if (
+            self.min_price is not None
+            and self.max_price is not None
+            and self.min_price > self.max_price
+        ):
+            raise ValidationError("min_price cannot be greater than max_price")
+
+
+@dataclass(frozen=True, slots=True)
+class AvailableRoom:
+    id: int
+    hotel_id: int
+    room_number: str
+    adults: int
+    children: int
+    bed: str
+    price: int
     total_days: int
     total_price: int

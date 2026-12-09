@@ -1,11 +1,20 @@
 from __future__ import annotations
 
 from app.application.dto import CurrentUser, RegisterUser, TokenPair
-from app.application.ports import Cache, PasswordHasher, TokenService, UnitOfWork
+from app.application.ports import Cache, PasswordHasher, RateLimiter, TokenService, UnitOfWork
 from app.domain.entities import User
-from app.domain.exceptions import AlreadyExistsError, AuthenticationError
+from app.domain.exceptions import (
+    AlreadyExistsError,
+    AuthenticationError,
+    TooManyRequestsError,
+)
 
 _DUMMY_PASSWORD = "dummy-password-for-timing"  # noqa: S105
+
+# Failed logins allowed per window, per email and per client IP.
+LOGIN_WINDOW_SECONDS = 15 * 60
+LOGIN_MAX_FAILURES_PER_EMAIL = 5
+LOGIN_MAX_FAILURES_PER_IP = 20
 
 
 def refresh_token_key(user_id: int) -> str:
@@ -21,11 +30,13 @@ class AuthService:
         hasher: PasswordHasher,
         tokens: TokenService,
         cache: Cache,
+        rate_limiter: RateLimiter,
     ) -> None:
         self._uow = uow
         self._hasher = hasher
         self._tokens = tokens
         self._cache = cache
+        self._limiter = rate_limiter
         self._dummy_hash: str | None = None
 
     async def register(self, data: RegisterUser) -> User:
@@ -44,18 +55,35 @@ class AuthService:
             await uow.commit()
         return user
 
-    async def login(self, email: str, password: str) -> TokenPair:
+    async def login(self, email: str, password: str, client_ip: str | None = None) -> TokenPair:
+        email = email.lower()
+        limits = {f"login:email:{email}": LOGIN_MAX_FAILURES_PER_EMAIL}
+        if client_ip:
+            limits[f"login:ip:{client_ip}"] = LOGIN_MAX_FAILURES_PER_IP
+
+        for key, limit in limits.items():
+            if await self._limiter.attempts(key) >= limit:
+                raise TooManyRequestsError(
+                    "Too many failed login attempts, try again later",
+                    retry_after_seconds=LOGIN_WINDOW_SECONDS,
+                )
+
         async with self._uow as uow:
-            user = await uow.users.get_by_email(email.lower())
+            user = await uow.users.get_by_email(email)
 
         if user is None:
             # Spend the same time as a real check so attackers cannot probe emails.
             await self._hasher.verify(password, await self._get_dummy_hash())
+            valid = False
+        else:
+            valid = await self._hasher.verify(password, user.hashed_password)
+
+        if not valid or user is None:
+            for key in limits:
+                await self._limiter.hit(key, LOGIN_WINDOW_SECONDS)
             raise AuthenticationError("Incorrect email or password")
 
-        if not await self._hasher.verify(password, user.hashed_password):
-            raise AuthenticationError("Incorrect email or password")
-
+        await self._limiter.reset(f"login:email:{email}")
         return await self._issue_tokens(user)
 
     async def refresh(self, refresh_token: str) -> TokenPair:

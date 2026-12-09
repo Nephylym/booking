@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 
 from app.presentation.api.dependencies import AuthServiceDep, CurrentUserDep
@@ -16,10 +16,17 @@ async def register(data: UserRegisterIn, auth: AuthServiceDep) -> object:
 
 @router.post("/login", response_model=TokenOut)
 async def login(
-    form: Annotated[OAuth2PasswordRequestForm, Depends()], auth: AuthServiceDep
+    request: Request,
+    form: Annotated[OAuth2PasswordRequestForm, Depends()],
+    auth: AuthServiceDep,
 ) -> object:
-    """OAuth2 password flow: send the email in the `username` field."""
-    return await auth.login(email=form.username, password=form.password)
+    """OAuth2 password flow: send the email in the `username` field.
+
+    After 5 failed attempts for one email (or 20 from one IP) within 15 minutes,
+    login answers 429 until the window ends.
+    """
+    client_ip = request.client.host if request.client else None
+    return await auth.login(email=form.username, password=form.password, client_ip=client_ip)
 
 
 @router.post("/refresh", response_model=TokenOut)

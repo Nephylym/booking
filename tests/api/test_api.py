@@ -1,11 +1,14 @@
 """HTTP tests: the real FastAPI app with in-memory fakes instead of Postgres/Redis."""
 
+import logging
 from collections.abc import Callable
+from datetime import date
 
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.fakes import FakeNotifier
+from app.presentation.api.container import Container
+from tests.fakes import FakeNotifier, FixedClock
 
 Headers = Callable[[str], dict[str, str]]
 
@@ -37,8 +40,45 @@ def create_hotel_and_room(client: TestClient, headers: dict[str, str]) -> tuple[
     return hotel.json()["id"], room.json()["id"]
 
 
-def test_health(client: TestClient) -> None:
-    assert client.get("/health").json() == {"status": "ok"}
+class TestHealthAndLogging:
+    def test_liveness(self, client: TestClient) -> None:
+        assert client.get("/health").json() == {"status": "ok", "checks": {}}
+
+    def test_readiness_ok(self, client: TestClient, container: Container) -> None:
+        async def ok() -> None:
+            return None
+
+        container.readiness_checks = {"database": ok, "redis": ok}
+        response = client.get("/health/ready")
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok", "checks": {"database": "ok", "redis": "ok"}}
+
+    def test_readiness_reports_failing_dependency(
+        self, client: TestClient, container: Container
+    ) -> None:
+        async def ok() -> None:
+            return None
+
+        async def down() -> None:
+            raise ConnectionError("redis is down")
+
+        container.readiness_checks = {"database": ok, "redis": down}
+        response = client.get("/health/ready")
+        assert response.status_code == 503
+        assert response.json()["checks"] == {"database": "ok", "redis": "error"}
+
+    def test_request_id_is_generated_or_echoed(self, client: TestClient) -> None:
+        generated = client.get("/health").headers["X-Request-ID"]
+        echoed = client.get("/health", headers={"X-Request-ID": "abc-123"})
+        assert len(generated) == 32
+        assert echoed.headers["X-Request-ID"] == "abc-123"
+
+    def test_requests_are_logged(
+        self, client: TestClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger="app.requests"):
+            client.get("/hotels")
+        assert "method=GET path=/hotels status=200" in caplog.text
 
 
 class TestAuth:
@@ -123,11 +163,14 @@ class TestHotelsAndRooms:
         headers = auth_headers("owner@x.com")
         hotel_id, room_id = create_hotel_and_room(client, headers)
 
-        assert client.get("/hotels", params={"city": "Kyiv"}).json()[0]["id"] == hotel_id
-        assert client.get("/hotels", params={"city": "Lviv"}).json() == []
+        kyiv = client.get("/hotels", params={"city": "Kyiv"}).json()
+        assert kyiv["items"][0]["id"] == hotel_id
+        assert kyiv["total"] == 1
+        assert client.get("/hotels", params={"city": "Lviv"}).json()["items"] == []
         assert client.get(f"/hotels/{hotel_id}").json()["name"] == "Grand"
-        assert [r["id"] for r in client.get(f"/hotels/{hotel_id}/rooms").json()] == [room_id]
-        assert len(client.get("/hotels/my", headers=headers).json()) == 1
+        rooms = client.get(f"/hotels/{hotel_id}/rooms").json()
+        assert [r["id"] for r in rooms["items"]] == [room_id]
+        assert client.get("/hotels/my", headers=headers).json()["total"] == 1
 
         patched = client.patch(f"/hotels/{hotel_id}", json={"gym": True}, headers=headers)
         assert patched.status_code == 200
@@ -189,7 +232,7 @@ class TestBookings:
         assert conflict.status_code == 409
 
         mine = client.get("/bookings/my", headers=guest).json()
-        assert [b["id"] for b in mine] == [booking_id]
+        assert [b["id"] for b in mine["items"]] == [booking_id]
 
         cancelled = client.delete(f"/bookings/{booking_id}", headers=guest)
         assert cancelled.json() == {"booking_id": booking_id, "refunded_points": 300}
@@ -215,3 +258,81 @@ class TestBookings:
         stay = {"room_id": 999, "date_from": "2030-01-10", "date_to": "2030-01-11"}
         response = client.post("/bookings", json=stay, headers=auth_headers("a@x.com"))
         assert response.status_code == 404
+
+
+class TestPagination:
+    def test_hotels_are_paginated(self, client: TestClient, auth_headers: Headers) -> None:
+        headers = auth_headers("owner@x.com")
+        for i in range(3):
+            client.post("/hotels", json={**HOTEL, "name": f"Hotel {i}"}, headers=headers)
+
+        page = client.get("/hotels", params={"limit": 2, "offset": 2}).json()
+
+        assert page["total"] == 3
+        assert page["limit"] == 2
+        assert page["offset"] == 2
+        assert [h["name"] for h in page["items"]] == ["Hotel 2"]
+
+    @pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 101}, {"offset": -1}])
+    def test_invalid_pagination(self, client: TestClient, params: dict[str, int]) -> None:
+        assert client.get("/hotels", params=params).status_code == 422
+
+
+class TestAvailability:
+    def test_search_available_rooms(self, client: TestClient, auth_headers: Headers) -> None:
+        _, room_id = create_hotel_and_room(client, auth_headers("owner@x.com"))
+        guest = auth_headers("guest@x.com")
+        query = {"date_from": "2030-01-10", "date_to": "2030-01-13", "city": "Kyiv"}
+
+        free = client.get("/rooms/available", params=query).json()
+        assert free["total"] == 1
+        assert free["items"][0]["id"] == room_id
+        assert free["items"][0]["total_price"] == 300
+
+        client.post(
+            "/bookings",
+            json={"room_id": room_id, "date_from": "2030-01-11", "date_to": "2030-01-12"},
+            headers=guest,
+        )
+        assert client.get("/rooms/available", params=query).json()["total"] == 0
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"date_from": "2030-01-13", "date_to": "2030-01-10"},
+            {"date_from": "2029-01-01", "date_to": "2029-01-03"},
+            {"date_from": "2030-01-10", "date_to": "2030-01-13", "adults": 0},
+            {"date_from": "2030-01-10", "date_to": "2030-01-13", "min_price": 9, "max_price": 1},
+            {"date_from": "2030-01-10"},
+        ],
+    )
+    def test_invalid_search(self, client: TestClient, params: dict[str, object]) -> None:
+        assert client.get("/rooms/available", params=params).status_code == 422
+
+
+class TestLoginRateLimit:
+    def test_too_many_failed_logins(self, client: TestClient, auth_headers: Headers) -> None:
+        auth_headers("a@x.com")
+        for _ in range(5):
+            response = client.post("/auth/login", data={"username": "a@x.com", "password": "bad"})
+            assert response.status_code == 401
+
+        blocked = client.post("/auth/login", data={"username": "a@x.com", "password": "password1"})
+
+        assert blocked.status_code == 429
+        assert blocked.headers["Retry-After"] == "900"
+
+
+def test_cannot_cancel_started_booking(
+    client: TestClient, auth_headers: Headers, clock: FixedClock
+) -> None:
+    _, room_id = create_hotel_and_room(client, auth_headers("owner@x.com"))
+    guest = auth_headers("guest@x.com")
+    stay = {"room_id": room_id, "date_from": "2030-01-10", "date_to": "2030-01-13"}
+    booking_id = client.post("/bookings", json=stay, headers=guest).json()["id"]
+
+    clock.current = date(2030, 1, 11)
+    response = client.delete(f"/bookings/{booking_id}", headers=guest)
+
+    assert response.status_code == 422
+    assert client.get("/users/me", headers=guest).json()["points"] == 9_700

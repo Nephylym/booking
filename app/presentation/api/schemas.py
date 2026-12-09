@@ -13,6 +13,13 @@ class ReadModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class PageOut[ItemT](ReadModel):
+    items: list[ItemT]
+    total: int
+    limit: int
+    offset: int
+
+
 # ---------- auth & users ----------
 
 
@@ -137,6 +144,33 @@ class RoomUpdateIn(BaseModel):
         return dto.UpdateRoom(**self.model_dump())
 
 
+class AvailabilityIn(BaseModel):
+    date_from: date
+    date_to: date
+    adults: int = Field(default=1, ge=1, le=20)
+    children: int = Field(default=0, ge=0, le=20)
+    country: str | None = None
+    city: str | None = None
+    hotel_id: int | None = None
+    min_price: int | None = Field(default=None, ge=0)
+    max_price: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def check(self) -> AvailabilityIn:
+        if self.date_from >= self.date_to:
+            raise ValueError("Check-out date must be after check-in date")
+        if (
+            self.min_price is not None
+            and self.max_price is not None
+            and self.min_price > self.max_price
+        ):
+            raise ValueError("min_price cannot be greater than max_price")
+        return self
+
+    def to_dto(self) -> dto.AvailabilityQuery:
+        return dto.AvailabilityQuery(**self.model_dump())
+
+
 class RoomOut(ReadModel):
     id: int
     hotel_id: int
@@ -145,6 +179,11 @@ class RoomOut(ReadModel):
     children: int
     bed: str
     price: int
+
+
+class AvailableRoomOut(RoomOut):
+    total_days: int
+    total_price: int
 
 
 # ---------- bookings ----------
@@ -185,3 +224,8 @@ class BookingCancelOut(BaseModel):
 
 class MessageOut(BaseModel):
     detail: str
+
+
+class HealthOut(BaseModel):
+    status: str
+    checks: dict[str, str] = Field(default_factory=dict)

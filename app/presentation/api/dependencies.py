@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from typing import Annotated, cast
 
-from fastapi import Depends, Request
+from fastapi import Depends, Query, Request
 from fastapi.security import OAuth2PasswordBearer
 
-from app.application.dto import CurrentUser
+from app.application.dto import MAX_PAGE_SIZE, CurrentUser, Pagination
 from app.application.services.auth import AuthService
 from app.application.services.bookings import BookingService
 from app.application.services.hotels import HotelService
@@ -24,7 +24,7 @@ ContainerDep = Annotated[Container, Depends(get_container)]
 
 
 def get_auth_service(c: ContainerDep) -> AuthService:
-    return AuthService(c.uow_factory(), c.hasher, c.tokens, c.cache)
+    return AuthService(c.uow_factory(), c.hasher, c.tokens, c.cache, c.rate_limiter)
 
 
 def get_user_service(c: ContainerDep) -> UserService:
@@ -36,7 +36,7 @@ def get_hotel_service(c: ContainerDep) -> HotelService:
 
 
 def get_room_service(c: ContainerDep) -> RoomService:
-    return RoomService(c.uow_factory(), c.cache)
+    return RoomService(c.uow_factory(), c.cache, c.clock)
 
 
 def get_booking_service(c: ContainerDep) -> BookingService:
@@ -57,3 +57,13 @@ def get_current_user(
 
 
 CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]
+
+
+def get_pagination(
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> Pagination:
+    return Pagination(limit=limit, offset=offset)
+
+
+PaginationDep = Annotated[Pagination, Depends(get_pagination)]
