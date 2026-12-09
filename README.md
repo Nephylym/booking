@@ -10,13 +10,16 @@ The project follows **Clean Architecture**: business rules do not depend on Fast
 
 ## Features
 
-- **Auth**: registration, JWT access and refresh tokens (OAuth2 password flow), refresh token rotation, logout, and Argon2 password hashing.
+- **Auth**: registration, JWT access and refresh tokens (OAuth2 password flow), refresh token rotation, logout, and Argon2 password hashing. Brute force is stopped by login rate limiting: 5 failed attempts per email or 20 per IP within 15 minutes, after which login answers `429`.
 - **Hotels**: create, update and soft-delete hotels; filter them by country, city, grade, restaurant and gym. Only the owner can change a hotel.
 - **Rooms**: manage the rooms of your own hotels.
-- **Bookings**: price quotes, booking with row-level locking, a date overlap check, payment from the user's points, and cancellation with a refund.
+- **Availability search**: find rooms that are free for every night of a stay and fit the guests. Filter by city, country, hotel and price range; results come cheapest first, with the total price for the stay.
+- **Bookings**: price quotes, booking with row-level locking, a date overlap check, payment from the user's points, and cancellation with a refund. A booking can be cancelled only before check-in.
+- **Pagination**: every list endpoint takes `limit` (1–100, default 20) and `offset`, and returns `{items, total, limit, offset}`.
 - **Caching**: hotel lists, hotel details and room lists are cached in Redis and cleared on every change.
 - **Background jobs**: a Celery worker sends confirmation emails over SMTP and retries on failure.
 - **Migrations**: Alembic manages the database schema.
+- **Observability**: one log line per request, with method, path, status, duration and an `X-Request-ID` that is echoed back. `/health` is the liveness probe; `/health/ready` checks PostgreSQL and Redis and answers `503` if either is down.
 
 ## Tech stack
 
@@ -91,8 +94,9 @@ All settings come from environment variables or from `.env`. See [`.env.example`
 | --- | --- |
 | `SECRET_KEY` | JWT signing key, at least 32 characters (`openssl rand -hex 32`) |
 | `DATABASE_URL` | `postgresql+asyncpg://user:password@host:5432/db` |
-| `REDIS_CACHE_URL` / `REDIS_CELERY_URL` | Redis for the cache and for the Celery broker |
+| `REDIS_CACHE_URL` / `REDIS_CELERY_URL` | Redis for the cache and login rate limits, and Redis for the Celery broker |
 | `ACCESS_TOKEN_MINUTES` / `REFRESH_TOKEN_DAYS` | Token lifetimes (15 minutes and 7 days by default) |
+| `LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING` or `ERROR` |
 | `SMTP_HOST`, `SMTP_PORT`, `EMAIL_SENDER`, `SMTP_PASSWORD` | SMTP settings for confirmation emails |
 
 ## API overview
@@ -106,33 +110,59 @@ All settings come from environment variables or from `.env`. See [`.env.example`
 | `GET` | `/users/me` | ✓ | Current user profile and balance |
 | `PATCH` | `/users/me` | ✓ | Update the profile |
 | `PUT` | `/users/me/password` | ✓ | Change the password |
+| `GET` | `/health`, `/health/ready` | | Liveness and readiness (database and Redis) |
 | `GET` | `/hotels` | | List hotels (`country`, `city`, `grade`, `restaurant`, `gym` filters) |
 | `GET` | `/hotels/my` | ✓ | Hotels owned by the current user |
 | `GET` | `/hotels/{id}` | | Hotel details |
 | `GET` | `/hotels/{id}/rooms` | | Rooms of a hotel |
 | `POST` / `PATCH` / `DELETE` | `/hotels`, `/hotels/{id}` | ✓ | Manage your hotels |
+| `GET` | `/rooms/available` | | Free rooms for `date_from`–`date_to`; filters: `adults`, `children`, `city`, `country`, `hotel_id`, `min_price`, `max_price` |
 | `GET` | `/rooms/{id}` | | Room details |
 | `POST` / `PATCH` / `DELETE` | `/rooms`, `/rooms/{id}` | ✓ | Manage rooms of your hotels |
 | `POST` | `/bookings/quote` | | Price of a stay, without booking |
 | `POST` | `/bookings` | ✓ | Book a room |
 | `GET` | `/bookings/my` | ✓ | Your active bookings |
-| `DELETE` | `/bookings/{id}` | ✓ | Cancel a booking and get the points back |
+| `DELETE` | `/bookings/{id}` | ✓ | Cancel a booking before check-in and get the points back |
 
-Errors use one format: `{"detail": "..."}`. For example, `404` means not found, `403` means not the owner, `409` means the room is already booked or the name is taken, and `402` means not enough points.
+List endpoints (`GET /hotels`, `/hotels/my`, `/hotels/{id}/rooms`, `/rooms/available`, `/bookings/my`) are paginated with `?limit=&offset=`.
+
+Example: free rooms in Kyiv for two adults and a child, up to 150 points a night:
+
+```bash
+curl "http://localhost:8000/rooms/available?date_from=2030-06-01&date_to=2030-06-05&city=Kyiv&adults=2&children=1&max_price=150"
+```
+
+```json
+{
+  "items": [
+    {"id": 7, "hotel_id": 2, "room_number": "204", "adults": 2, "children": 1,
+     "bed": "double", "price": 120, "total_days": 4, "total_price": 480}
+  ],
+  "total": 1, "limit": 20, "offset": 0
+}
+```
+
+Errors use one format: `{"detail": "..."}`. For example, `404` means not found, `403` means not the owner, `409` means the room is already booked or the name is taken, `402` means not enough points, and `429` means too many failed logins (see the `Retry-After` header).
 
 ## Tests and code quality
 
 ```bash
-pytest                # 100+ tests, no database or Redis needed
+pytest                # unit and API tests: no database or Redis needed
 pytest --cov          # with a coverage report
 ruff check . && ruff format --check .
 mypy app tests
+
+# integration tests against real services (CI runs these too)
+TEST_DATABASE_URL=postgresql+asyncpg://booking:booking@localhost:5432/booking_test \
+TEST_REDIS_URL=redis://localhost:6379/15 \
+pytest -m integration
 ```
 
-- `tests/unit` covers domain rules, every use case (with in-memory fakes from `tests/fakes.py`), and the JWT, Redis and email adapters (with mocks).
+- `tests/unit` covers domain rules, every use case (with in-memory fakes from `tests/fakes.py`), and the JWT, Redis, rate limiter and email adapters (with mocks).
 - `tests/api` covers the real FastAPI app over HTTP, wired to the same fakes.
+- `tests/integration` covers the SQL repositories, the availability query, Redis, and a race where five users book the same room at once (exactly one wins), all on real PostgreSQL and Redis. These tests are skipped unless `TEST_DATABASE_URL` and `TEST_REDIS_URL` are set, and they empty the given database and Redis DB, so point them at a throwaway database.
 
-GitHub Actions runs lint, type checks and tests on every push and pull request.
+GitHub Actions runs two jobs on every push and pull request: lint, types and unit tests; and integration tests with PostgreSQL and Redis service containers, which also check that the Alembic migrations match the models.
 
 ## Author
 
