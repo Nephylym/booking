@@ -1,5 +1,23 @@
-__pycache__
-__init__.py
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Secrets
 .env
-migrations
-alembic.ini
+
+# IDE
+.idea/
+.vscode/
+
+# Local Redis dumps
+dump.rdb
