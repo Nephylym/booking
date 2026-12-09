@@ -36,4 +36,11 @@ async def refresh(data: RefreshTokenIn, auth: AuthServiceDep) -> object:
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
 async def logout(current_user: CurrentUserDep, auth: AuthServiceDep) -> None:
-    await auth.logout(current_user.id)
+    """End the current session: its refresh and access tokens stop working."""
+    await auth.logout(current_user)
+
+
+@router.post("/logout-all", status_code=status.HTTP_204_NO_CONTENT)
+async def logout_everywhere(current_user: CurrentUserDep, auth: AuthServiceDep) -> None:
+    """End every session of the user, on all devices."""
+    await auth.logout_everywhere(current_user.id)

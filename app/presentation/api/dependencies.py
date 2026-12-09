@@ -40,7 +40,7 @@ def get_room_service(c: ContainerDep) -> RoomService:
 
 
 def get_booking_service(c: ContainerDep) -> BookingService:
-    return BookingService(c.uow_factory(), c.notifier, c.clock)
+    return BookingService(c.uow_factory(), c.clock)
 
 
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
@@ -50,10 +50,10 @@ RoomServiceDep = Annotated[RoomService, Depends(get_room_service)]
 BookingServiceDep = Annotated[BookingService, Depends(get_booking_service)]
 
 
-def get_current_user(
+async def get_current_user(
     token: Annotated[str, Depends(oauth2_scheme)], auth: AuthServiceDep
 ) -> CurrentUser:
-    return auth.authenticate(token)
+    return await auth.authenticate(token)
 
 
 CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]

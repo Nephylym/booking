@@ -20,6 +20,7 @@ def _changes(obj: object) -> dict[str, Any]:
 class CurrentUser:
     id: int
     is_superuser: bool = False
+    session_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

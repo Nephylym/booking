@@ -20,21 +20,24 @@ class JwtTokenService:
     def _encode(self, payload: dict[str, Any], ttl_seconds: int) -> str:
         now = datetime.now(UTC)
         payload = {
+            "jti": uuid.uuid4().hex,
             **payload,
             "iat": now,
             "exp": now + timedelta(seconds=ttl_seconds),
-            "jti": uuid.uuid4().hex,
         }
         return jwt.encode(payload, self._secret_key, algorithm=self.ALGORITHM)
 
-    def create_access_token(self, user_id: int, is_superuser: bool) -> str:
+    def create_access_token(self, user_id: int, is_superuser: bool, session_id: str) -> str:
         return self._encode(
-            {"sub": str(user_id), "superuser": is_superuser, "type": "access"},
+            {"sub": str(user_id), "superuser": is_superuser, "sid": session_id, "type": "access"},
             self.access_ttl_seconds,
         )
 
-    def create_refresh_token(self, user_id: int) -> str:
-        return self._encode({"sub": str(user_id), "type": "refresh"}, self.refresh_ttl_seconds)
+    def create_refresh_token(self, user_id: int, session_id: str, token_id: str) -> str:
+        return self._encode(
+            {"sub": str(user_id), "sid": session_id, "jti": token_id, "type": "refresh"},
+            self.refresh_ttl_seconds,
+        )
 
     def decode(self, token: str, expected_type: str) -> dict[str, Any]:
         try:

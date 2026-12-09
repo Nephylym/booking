@@ -75,7 +75,6 @@ def container(
     cache: FakeCache,
     hasher: FakePasswordHasher,
     tokens: FakeTokenService,
-    notifier: FakeNotifier,
     clock: FixedClock,
     rate_limiter: FakeRateLimiter,
 ) -> Container:
@@ -84,7 +83,6 @@ def container(
         cache=cache,
         hasher=hasher,
         tokens=tokens,
-        notifier=notifier,
         clock=clock,
         rate_limiter=rate_limiter,
     )
@@ -117,7 +115,7 @@ def room_service(container: Container) -> RoomService:
 @pytest.fixture
 def booking_service(container: Container) -> BookingService:
     c = container
-    return BookingService(c.uow_factory(), c.notifier, c.clock)
+    return BookingService(c.uow_factory(), c.clock)
 
 
 # ---------- ready-made data ----------

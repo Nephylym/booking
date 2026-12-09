@@ -5,14 +5,16 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime, time
 from types import TracebackType
 from typing import Any, Protocol, Self
 
 from app.application.dto import AvailabilityQuery, Page, Pagination
+from app.application.outbox import OutboxMessage
 from app.application.ports import (
     BookingRepository,
     HotelRepository,
+    OutboxRepository,
     RoomRepository,
     UserRepository,
 )
@@ -58,6 +60,7 @@ class FakeDatabase:
         self.hotels: _Table[Hotel] = _Table()
         self.rooms: _Table[Room] = _Table()
         self.bookings: _Table[Booking] = _Table()
+        self.outbox: _Table[OutboxMessage] = _Table()
 
 
 class FakeUserRepository:
@@ -184,6 +187,21 @@ class FakeBookingRepository:
         )
 
 
+class FakeOutboxRepository:
+    def __init__(self, table: _Table[OutboxMessage]) -> None:
+        self._t = table
+
+    async def add(self, message: OutboxMessage) -> OutboxMessage:
+        return self._t.save(message)
+
+    async def update(self, message: OutboxMessage) -> OutboxMessage:
+        return self._t.save(message)
+
+    async def fetch_pending(self, limit: int, max_attempts: int) -> list[OutboxMessage]:
+        pending = [m for m in self._t.all() if m.processed_at is None and m.attempts < max_attempts]
+        return sorted(pending, key=lambda m: m.id or 0)[:limit]
+
+
 class FakeUnitOfWork:
     """Writes go to a staging copy and reach the shared DB only on commit."""
 
@@ -199,6 +217,7 @@ class FakeUnitOfWork:
             self._staged.rooms, self._staged.hotels, self._staged.bookings
         )
         self.bookings: BookingRepository = FakeBookingRepository(self._staged.bookings)
+        self.outbox: OutboxRepository = FakeOutboxRepository(self._staged.outbox)
         return self
 
     async def __aexit__(
@@ -272,32 +291,34 @@ class FakePasswordHasher:
 
 
 class FakeTokenService:
-    """Readable tokens like `access:1:0:3`; the counter keeps every token unique."""
+    """Opaque tokens (`tok-1`, `tok-2`, ...) mapped to their payloads."""
 
     access_ttl_seconds = 900
     refresh_ttl_seconds = 604_800
 
     def __init__(self) -> None:
-        self._counter = 0
+        self.issued: dict[str, dict[str, Any]] = {}
 
-    def _next(self) -> int:
-        self._counter += 1
-        return self._counter
+    def _issue(self, payload: dict[str, Any]) -> str:
+        token = f"tok-{len(self.issued) + 1}"
+        self.issued[token] = payload
+        return token
 
-    def create_access_token(self, user_id: int, is_superuser: bool) -> str:
-        return f"access:{user_id}:{int(is_superuser)}:{self._next()}"
+    def create_access_token(self, user_id: int, is_superuser: bool, session_id: str) -> str:
+        return self._issue(
+            {"sub": str(user_id), "superuser": is_superuser, "sid": session_id, "type": "access"}
+        )
 
-    def create_refresh_token(self, user_id: int) -> str:
-        return f"refresh:{user_id}:0:{self._next()}"
+    def create_refresh_token(self, user_id: int, session_id: str, token_id: str) -> str:
+        return self._issue(
+            {"sub": str(user_id), "sid": session_id, "jti": token_id, "type": "refresh"}
+        )
 
     def decode(self, token: str, expected_type: str) -> dict[str, Any]:
-        try:
-            token_type, user_id, superuser, _ = token.split(":")
-        except ValueError as exc:
-            raise AuthenticationError("Could not validate credentials") from exc
-        if token_type != expected_type:
+        payload = self.issued.get(token)
+        if payload is None or payload["type"] != expected_type:
             raise AuthenticationError("Could not validate credentials")
-        return {"sub": user_id, "superuser": superuser == "1", "type": token_type}
+        return dict(payload)
 
 
 @dataclass
@@ -315,7 +336,7 @@ class FakeNotifier:
     sent: list[SentNotification] = field(default_factory=list)
     fail: bool = False
 
-    def booking_confirmed(self, **kwargs: Any) -> None:
+    async def booking_confirmed(self, **kwargs: Any) -> None:
         if self.fail:
             raise ConnectionError("broker is down")
         self.sent.append(SentNotification(**kwargs))
@@ -327,3 +348,6 @@ class FixedClock:
 
     def today(self) -> date:
         return self.current
+
+    def now(self) -> datetime:
+        return datetime.combine(self.current, time(12, 0), tzinfo=UTC)

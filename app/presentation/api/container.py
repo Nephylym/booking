@@ -6,7 +6,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from app.application.ports import (
-    BookingNotifier,
     Cache,
     Clock,
     PasswordHasher,
@@ -22,7 +21,6 @@ class Container:
     cache: Cache
     hasher: PasswordHasher
     tokens: TokenService
-    notifier: BookingNotifier
     clock: Clock
     rate_limiter: RateLimiter
     # Named dependency checks for /health/ready; each raises if the dependency is down.

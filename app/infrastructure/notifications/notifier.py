@@ -1,10 +1,11 @@
+import asyncio
 from datetime import date
 
 
 class CeleryBookingNotifier:
     """Queues a confirmation email; the Celery worker sends it."""
 
-    def booking_confirmed(
+    async def booking_confirmed(
         self,
         *,
         email: str,
@@ -14,10 +15,12 @@ class CeleryBookingNotifier:
         date_to: date,
         total_price: int,
     ) -> None:
-        # Imported lazily so the API process does not configure Celery until needed.
+        # Imported lazily so processes that never send email do not configure Celery.
         from app.infrastructure.notifications.tasks import send_booking_email
 
-        send_booking_email.delay(
+        # .delay() talks to the broker over the network; keep it off the event loop.
+        await asyncio.to_thread(
+            send_booking_email.delay,
             email=email,
             booking_id=booking_id,
             room_number=room_number,

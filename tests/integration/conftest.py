@@ -26,7 +26,7 @@ from app.infrastructure.db.uow import SqlUnitOfWork
 DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 REDIS_URL = os.environ.get("TEST_REDIS_URL")
 
-TABLES = ("bookings", "rooms", "hotels", "users")
+TABLES = ("outbox_messages", "bookings", "rooms", "hotels", "users")
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

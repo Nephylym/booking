@@ -20,16 +20,19 @@ class TestJwtTokenService:
     service = JwtTokenService(SECRET, access_minutes=15, refresh_days=7)
 
     def test_access_token_round_trip(self) -> None:
-        token = self.service.create_access_token(5, is_superuser=True)
+        token = self.service.create_access_token(5, is_superuser=True, session_id="s1")
         payload = self.service.decode(token, expected_type="access")
         assert payload["sub"] == "5"
         assert payload["superuser"] is True
+        assert payload["sid"] == "s1"
 
-    def test_refresh_tokens_are_unique(self) -> None:
-        assert self.service.create_refresh_token(1) != self.service.create_refresh_token(1)
+    def test_refresh_token_carries_session_and_id(self) -> None:
+        token = self.service.create_refresh_token(1, session_id="s1", token_id="t1")
+        payload = self.service.decode(token, expected_type="refresh")
+        assert (payload["sid"], payload["jti"]) == ("s1", "t1")
 
     def test_wrong_type_rejected(self) -> None:
-        token = self.service.create_refresh_token(1)
+        token = self.service.create_refresh_token(1, "s1", "t1")
         with pytest.raises(AuthenticationError):
             self.service.decode(token, expected_type="access")
 
@@ -43,7 +46,7 @@ class TestJwtTokenService:
             self.service.decode(expired, expected_type="access")
 
     def test_foreign_signature_rejected(self) -> None:
-        other = JwtTokenService("x" * 32, 15, 7).create_access_token(1, False)
+        other = JwtTokenService("x" * 32, 15, 7).create_access_token(1, False, "s1")
         with pytest.raises(AuthenticationError):
             self.service.decode(other, expected_type="access")
 

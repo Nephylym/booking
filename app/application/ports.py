@@ -6,11 +6,12 @@ tests provide in-memory fakes.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from types import TracebackType
 from typing import Any, Protocol, Self
 
 from app.application.dto import AvailabilityQuery, Page, Pagination
+from app.application.outbox import OutboxMessage
 from app.domain.entities import Booking, Hotel, Room, StayPeriod, User
 
 
@@ -47,6 +48,15 @@ class BookingRepository(Protocol):
     async def update(self, booking: Booking) -> Booking: ...
 
 
+class OutboxRepository(Protocol):
+    async def add(self, message: OutboxMessage) -> OutboxMessage: ...
+    async def fetch_pending(self, limit: int, max_attempts: int) -> list[OutboxMessage]:
+        """Oldest undelivered messages, locked so concurrent relays skip them."""
+        ...
+
+    async def update(self, message: OutboxMessage) -> OutboxMessage: ...
+
+
 class UnitOfWork(Protocol):
     """Groups repository calls into a single transaction."""
 
@@ -54,6 +64,7 @@ class UnitOfWork(Protocol):
     hotels: HotelRepository
     rooms: RoomRepository
     bookings: BookingRepository
+    outbox: OutboxRepository
 
     async def __aenter__(self) -> Self: ...
     async def __aexit__(
@@ -90,15 +101,15 @@ class TokenService(Protocol):
     access_ttl_seconds: int
     refresh_ttl_seconds: int
 
-    def create_access_token(self, user_id: int, is_superuser: bool) -> str: ...
-    def create_refresh_token(self, user_id: int) -> str: ...
+    def create_access_token(self, user_id: int, is_superuser: bool, session_id: str) -> str: ...
+    def create_refresh_token(self, user_id: int, session_id: str, token_id: str) -> str: ...
     def decode(self, token: str, expected_type: str) -> dict[str, Any]:
         """Return the payload or raise AuthenticationError."""
         ...
 
 
 class BookingNotifier(Protocol):
-    def booking_confirmed(
+    async def booking_confirmed(
         self,
         *,
         email: str,
@@ -112,3 +123,6 @@ class BookingNotifier(Protocol):
 
 class Clock(Protocol):
     def today(self) -> date: ...
+    def now(self) -> datetime:
+        """Current time, timezone-aware (UTC)."""
+        ...

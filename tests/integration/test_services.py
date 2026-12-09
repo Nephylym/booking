@@ -4,6 +4,8 @@ import asyncio
 from collections.abc import Callable
 from datetime import date
 
+import pytest
+
 from app.application.dto import (
     BookingRequest,
     CreateHotel,
@@ -15,9 +17,10 @@ from app.application.dto import (
 from app.application.services.auth import AuthService
 from app.application.services.bookings import BookingService
 from app.application.services.hotels import HotelService
+from app.application.services.outbox import OutboxRelay, default_handlers
 from app.application.services.rooms import RoomService
 from app.domain.entities import User
-from app.domain.exceptions import RoomUnavailableError
+from app.domain.exceptions import AuthenticationError, RoomUnavailableError
 from app.infrastructure.cache.rate_limiter import RedisRateLimiter
 from app.infrastructure.cache.redis_cache import RedisCache
 from app.infrastructure.db.uow import SqlUnitOfWork
@@ -32,20 +35,23 @@ async def test_full_flow(
     sql_uow_factory: UowFactory, redis_cache: RedisCache, redis_limiter: RedisRateLimiter
 ) -> None:
     clock = FixedClock(date(2030, 1, 1))
-    notifier = FakeNotifier()
     tokens = JwtTokenService("k" * 32, access_minutes=15, refresh_days=7)
     auth = AuthService(
         sql_uow_factory(), Argon2PasswordHasher(), tokens, redis_cache, redis_limiter
     )
     hotels = HotelService(sql_uow_factory(), redis_cache)
     rooms = RoomService(sql_uow_factory(), redis_cache, clock)
-    bookings = BookingService(sql_uow_factory(), notifier, clock)
+    bookings = BookingService(sql_uow_factory(), clock)
 
     owner = await auth.register(RegisterUser("O", "W", "", "owner@example.com", "password1"))
     guest = await auth.register(RegisterUser("G", "U", "", "guest@example.com", "password1"))
     pair = await auth.login("guest@example.com", "password1")
-    assert auth.authenticate(pair.access_token).id == guest.id
-    assert (await auth.refresh(pair.refresh_token)).access_token
+    assert (await auth.authenticate(pair.access_token)).id == guest.id
+    rotated = await auth.refresh(pair.refresh_token)
+    with pytest.raises(AuthenticationError, match="reuse"):
+        await auth.refresh(pair.refresh_token)
+    with pytest.raises(AuthenticationError):
+        await auth.authenticate(rotated.access_token)
 
     hotel = await hotels.create(
         owner.id, CreateHotel("Grand", "Ukraine", "Kyiv", "Street 1", 5, True, False)
@@ -58,7 +64,11 @@ async def test_full_flow(
 
     request = BookingRequest(room.id, date(2030, 1, 10), date(2030, 1, 13))
     booking = await bookings.create(guest.id, request)
+    notifier = FakeNotifier()
+    relay = OutboxRelay(sql_uow_factory(), default_handlers(notifier), clock)
+    assert (await relay.relay_once()).sent == 1
     assert notifier.sent[0].booking_id == booking.id
+    assert (await relay.relay_once()).sent == 0
 
     cancelled = await bookings.cancel(guest.id, booking.id)
     assert cancelled.total_price == 300
@@ -86,7 +96,7 @@ async def test_concurrent_bookings_of_same_room(sql_uow_factory: UowFactory) -> 
     request = BookingRequest(room.id, date(2030, 1, 10), date(2030, 1, 13))
 
     async def attempt(user_id: int) -> str:
-        service = BookingService(sql_uow_factory(), FakeNotifier(), clock)
+        service = BookingService(sql_uow_factory(), clock)
         try:
             await service.create(user_id, request)
             return "booked"

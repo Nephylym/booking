@@ -7,7 +7,8 @@ from fastapi import FastAPI
 
 from app.presentation.api.container import Container
 from app.presentation.api.errors import register_error_handlers
-from app.presentation.api.middleware import register_request_logging
+from app.presentation.api.metrics import HttpMetrics, register_metrics_endpoint
+from app.presentation.api.middleware import register_request_middleware
 from app.presentation.api.routers import auth, bookings, health, hotels, rooms, users
 
 
@@ -25,7 +26,6 @@ async def production_lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     from app.infrastructure.db.uow import SqlUnitOfWork
     from app.infrastructure.logging import configure_logging
-    from app.infrastructure.notifications.notifier import CeleryBookingNotifier
     from app.infrastructure.security.passwords import Argon2PasswordHasher
     from app.infrastructure.security.tokens import JwtTokenService
 
@@ -45,7 +45,6 @@ async def production_lifespan(app: FastAPI) -> AsyncIterator[None]:
             settings.access_token_minutes,
             settings.refresh_token_days,
         ),
-        notifier=CeleryBookingNotifier(),
         clock=SystemClock(),
         rate_limiter=RedisRateLimiter(cache.client),
         readiness_checks={
@@ -64,14 +63,17 @@ def create_app(container: Container | None = None) -> FastAPI:
     """Create the FastAPI app. Pass a container to run without real infrastructure."""
     app = FastAPI(
         title="Booking API",
-        version="2.1.0",
+        version="2.2.0",
         lifespan=None if container else production_lifespan,
     )
     if container is not None:
         app.state.container = container
 
     register_error_handlers(app)
-    register_request_logging(app)
+    metrics = HttpMetrics()
+    app.state.metrics = metrics
+    register_request_middleware(app, metrics)
+    register_metrics_endpoint(app, metrics)
     for module in (health, auth, users, hotels, rooms, bookings):
         app.include_router(module.router)
 

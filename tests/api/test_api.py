@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.presentation.api.container import Container
-from tests.fakes import FakeNotifier, FixedClock
+from tests.fakes import FakeDatabase, FixedClock
 
 Headers = Callable[[str], dict[str, str]]
 
@@ -213,7 +213,7 @@ class TestHotelsAndRooms:
 
 class TestBookings:
     def test_full_booking_flow(
-        self, client: TestClient, auth_headers: Headers, notifier: FakeNotifier
+        self, client: TestClient, auth_headers: Headers, db: FakeDatabase
     ) -> None:
         _, room_id = create_hotel_and_room(client, auth_headers("owner@x.com"))
         guest = auth_headers("guest@x.com")
@@ -225,7 +225,8 @@ class TestBookings:
         created = client.post("/bookings", json=stay, headers=guest)
         assert created.status_code == 201
         booking_id = created.json()["id"]
-        assert notifier.sent[0].email == "guest@x.com"
+        [email] = db.outbox.rows.values()
+        assert email.payload["email"] == "guest@x.com"
         assert client.get("/users/me", headers=guest).json()["points"] == 9_700
 
         conflict = client.post("/bookings", json=stay, headers=guest)
@@ -336,3 +337,67 @@ def test_cannot_cancel_started_booking(
 
     assert response.status_code == 422
     assert client.get("/users/me", headers=guest).json()["points"] == 9_700
+
+
+class TestMetrics:
+    def test_requests_are_counted_by_route_template(
+        self, client: TestClient, auth_headers: Headers
+    ) -> None:
+        headers = auth_headers("owner@x.com")
+        hotel_id, _ = create_hotel_and_room(client, headers)
+        client.get(f"/hotels/{hotel_id}")
+        client.get(f"/hotels/{hotel_id}")
+        client.get("/hotels/999")
+
+        body = client.get("/metrics").text
+
+        assert (
+            'http_requests_total{method="GET",route="/hotels/{hotel_id}",status="200"} 2.0' in body
+        )
+        assert (
+            'http_requests_total{method="GET",route="/hotels/{hotel_id}",status="404"} 1.0' in body
+        )
+        assert 'http_requests_total{method="POST",route="/hotels",status="201"} 1.0' in body
+        assert "http_request_duration_seconds_bucket" in body
+        assert "/hotels/999" not in body  # raw ids never become labels
+
+    def test_unknown_paths_share_one_label(self, client: TestClient) -> None:
+        client.get("/nope/1")
+        client.get("/nope/2")
+        body = client.get("/metrics").text
+        assert 'route="unmatched",status="404"} 2.0' in body
+
+    def test_metrics_endpoint_is_not_in_openapi(self, client: TestClient) -> None:
+        assert "/metrics" not in client.get("/openapi.json").json()["paths"]
+
+
+class TestSessions:
+    def login(self, client: TestClient, email: str = "a@x.com") -> dict[str, str]:
+        response = client.post("/auth/login", data={"username": email, "password": "password1"})
+        assert response.status_code == 200
+        return dict(response.json())
+
+    def test_reused_refresh_token_kills_the_session(
+        self, client: TestClient, auth_headers: Headers
+    ) -> None:
+        auth_headers("a@x.com")
+        first = self.login(client)
+        second = client.post("/auth/refresh", json={"refresh_token": first["refresh_token"]}).json()
+
+        replay = client.post("/auth/refresh", json={"refresh_token": first["refresh_token"]})
+
+        assert replay.status_code == 401
+        assert "reuse" in replay.json()["detail"]
+        me = client.get("/users/me", headers={"Authorization": f"Bearer {second['access_token']}"})
+        assert me.status_code == 401
+
+    def test_logout_all_ends_every_session(self, client: TestClient, auth_headers: Headers) -> None:
+        auth_headers("a@x.com")
+        phone, laptop = self.login(client), self.login(client)
+        bearer = {"Authorization": f"Bearer {phone['access_token']}"}
+
+        assert client.post("/auth/logout-all", headers=bearer).status_code == 204
+
+        for session in (phone, laptop):
+            headers = {"Authorization": f"Bearer {session['access_token']}"}
+            assert client.get("/users/me", headers=headers).status_code == 401

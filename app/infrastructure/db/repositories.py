@@ -17,9 +17,16 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel.sql.expression import SelectOfScalar
 
 from app.application.dto import AvailabilityQuery, Page, Pagination
+from app.application.outbox import OutboxMessage
 from app.domain.entities import Booking, Hotel, Room, StayPeriod, User
 from app.domain.exceptions import AlreadyExistsError
-from app.infrastructure.db.tables import BookingTable, HotelTable, RoomTable, UserTable
+from app.infrastructure.db.tables import (
+    BookingTable,
+    HotelTable,
+    OutboxTable,
+    RoomTable,
+    UserTable,
+)
 
 HOTEL_FILTER_FIELDS = {"country", "city", "grade", "restaurant", "gym"}
 
@@ -238,3 +245,30 @@ class SqlBookingRepository:
             BookingTable.date_to > period.date_from,
         )
         return (await self._session.exec(query.limit(1))).first() is not None
+
+
+class SqlOutboxRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    @staticmethod
+    def _to_message(row: OutboxTable) -> OutboxMessage:
+        return OutboxMessage(**row.model_dump())
+
+    async def add(self, message: OutboxMessage) -> OutboxMessage:
+        return self._to_message(await _save(self._session, OutboxTable, asdict(message)))
+
+    async def update(self, message: OutboxMessage) -> OutboxMessage:
+        return await self.add(message)
+
+    async def fetch_pending(self, limit: int, max_attempts: int) -> list[OutboxMessage]:
+        query = (
+            select(OutboxTable)
+            .where(col(OutboxTable.processed_at).is_(None), OutboxTable.attempts < max_attempts)
+            .order_by(col(OutboxTable.id))
+            .limit(limit)
+            # Several relays can run at once; each takes rows the others have not locked.
+            .with_for_update(skip_locked=True)
+        )
+        rows = (await self._session.exec(query)).all()
+        return [self._to_message(row) for row in rows]
