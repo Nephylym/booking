@@ -1,0 +1,262 @@
+"""In-memory implementations of the application ports. No database, Redis or SMTP."""
+
+from __future__ import annotations
+
+import copy
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import date
+from types import TracebackType
+from typing import Any, Protocol, Self
+
+from app.application.ports import (
+    BookingRepository,
+    HotelRepository,
+    RoomRepository,
+    UserRepository,
+)
+from app.domain.entities import Booking, Hotel, Room, StayPeriod, User
+from app.domain.exceptions import AuthenticationError
+
+
+class _HasId(Protocol):
+    id: int | None
+
+
+class _Table[T: _HasId]:
+    """Stores copies of entities so tests behave like a real DB (no shared refs)."""
+
+    def __init__(self) -> None:
+        self.rows: dict[int, T] = {}
+        self._next_id = 1
+
+    def save(self, entity: T) -> T:
+        if entity.id is None:
+            entity.id = self._next_id
+            self._next_id += 1
+        self.rows[entity.id] = copy.deepcopy(entity)
+        return copy.deepcopy(entity)
+
+    def find(self, entity_id: int) -> T | None:
+        row = self.rows.get(entity_id)
+        return copy.deepcopy(row) if row is not None else None
+
+    def all(self) -> list[T]:
+        return [copy.deepcopy(row) for row in self.rows.values()]
+
+
+class FakeDatabase:
+    """Shared state for all FakeUnitOfWork instances in a test."""
+
+    def __init__(self) -> None:
+        self.users: _Table[User] = _Table()
+        self.hotels: _Table[Hotel] = _Table()
+        self.rooms: _Table[Room] = _Table()
+        self.bookings: _Table[Booking] = _Table()
+
+
+class FakeUserRepository:
+    def __init__(self, table: _Table[User]) -> None:
+        self._t = table
+
+    async def add(self, user: User) -> User:
+        return self._t.save(user)
+
+    async def update(self, user: User) -> User:
+        return self._t.save(user)
+
+    async def get(self, user_id: int, *, for_update: bool = False) -> User | None:
+        return self._t.find(user_id)
+
+    async def get_by_email(self, email: str) -> User | None:
+        return next((u for u in self._t.all() if u.email == email), None)
+
+
+class FakeHotelRepository:
+    def __init__(self, table: _Table[Hotel]) -> None:
+        self._t = table
+
+    async def add(self, hotel: Hotel) -> Hotel:
+        return self._t.save(hotel)
+
+    async def update(self, hotel: Hotel) -> Hotel:
+        return self._t.save(hotel)
+
+    async def get(self, hotel_id: int) -> Hotel | None:
+        hotel = self._t.find(hotel_id)
+        return hotel if hotel and hotel.is_active else None
+
+    async def get_by_name(self, name: str) -> Hotel | None:
+        return next((h for h in self._t.all() if h.name == name), None)
+
+    async def search(self, filters: dict[str, Any]) -> Sequence[Hotel]:
+        return [
+            h
+            for h in self._t.all()
+            if h.is_active and all(getattr(h, k) == v for k, v in filters.items())
+        ]
+
+    async def list_by_owner(self, owner_id: int) -> Sequence[Hotel]:
+        return [h for h in self._t.all() if h.is_active and h.owner_id == owner_id]
+
+
+class FakeRoomRepository:
+    def __init__(self, table: _Table[Room]) -> None:
+        self._t = table
+
+    async def add(self, room: Room) -> Room:
+        return self._t.save(room)
+
+    async def update(self, room: Room) -> Room:
+        return self._t.save(room)
+
+    async def get(self, room_id: int, *, for_update: bool = False) -> Room | None:
+        room = self._t.find(room_id)
+        return room if room and room.is_active else None
+
+    async def list_by_hotel(self, hotel_id: int) -> Sequence[Room]:
+        return [r for r in self._t.all() if r.is_active and r.hotel_id == hotel_id]
+
+
+class FakeBookingRepository:
+    def __init__(self, table: _Table[Booking]) -> None:
+        self._t = table
+
+    async def add(self, booking: Booking) -> Booking:
+        return self._t.save(booking)
+
+    async def update(self, booking: Booking) -> Booking:
+        return self._t.save(booking)
+
+    async def get(self, booking_id: int, *, for_update: bool = False) -> Booking | None:
+        booking = self._t.find(booking_id)
+        return booking if booking and booking.is_active else None
+
+    async def list_by_user(self, user_id: int) -> Sequence[Booking]:
+        return [b for b in self._t.all() if b.is_active and b.user_id == user_id]
+
+    async def has_overlap(self, room_id: int, period: StayPeriod) -> bool:
+        return any(
+            b.is_active and b.room_id == room_id and b.period.overlaps(period)
+            for b in self._t.all()
+        )
+
+
+class FakeUnitOfWork:
+    """Writes go to a staging copy and reach the shared DB only on commit."""
+
+    def __init__(self, db: FakeDatabase) -> None:
+        self._db = db
+        self.committed = False
+
+    async def __aenter__(self) -> Self:
+        self._staged = copy.deepcopy(self._db)
+        self.users: UserRepository = FakeUserRepository(self._staged.users)
+        self.hotels: HotelRepository = FakeHotelRepository(self._staged.hotels)
+        self.rooms: RoomRepository = FakeRoomRepository(self._staged.rooms)
+        self.bookings: BookingRepository = FakeBookingRepository(self._staged.bookings)
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del self._staged
+
+    async def commit(self) -> None:
+        self._db.__dict__.update(copy.deepcopy(self._staged).__dict__)
+        self.committed = True
+
+    async def rollback(self) -> None:
+        self._staged = copy.deepcopy(self._db)
+
+
+class FakeCache:
+    def __init__(self) -> None:
+        self.data: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
+
+    async def get(self, key: str) -> Any | None:
+        raw = self.data.get(key)
+        return json.loads(raw) if raw is not None else None
+
+    async def set(self, key: str, value: Any, ttl_seconds: int) -> None:
+        # Round-trip through JSON to catch values that Redis could not store.
+        self.data[key] = json.dumps(value, default=str)
+        self.ttls[key] = ttl_seconds
+
+    async def delete(self, key: str) -> None:
+        self.data.pop(key, None)
+
+    async def delete_prefix(self, prefix: str) -> None:
+        for key in [k for k in self.data if k.startswith(prefix)]:
+            del self.data[key]
+
+
+class FakePasswordHasher:
+    async def hash(self, password: str) -> str:
+        return f"hashed:{password}"
+
+    async def verify(self, password: str, hashed_password: str) -> bool:
+        return hashed_password == f"hashed:{password}"
+
+
+class FakeTokenService:
+    """Readable tokens like `access:1:0:3`; the counter keeps every token unique."""
+
+    access_ttl_seconds = 900
+    refresh_ttl_seconds = 604_800
+
+    def __init__(self) -> None:
+        self._counter = 0
+
+    def _next(self) -> int:
+        self._counter += 1
+        return self._counter
+
+    def create_access_token(self, user_id: int, is_superuser: bool) -> str:
+        return f"access:{user_id}:{int(is_superuser)}:{self._next()}"
+
+    def create_refresh_token(self, user_id: int) -> str:
+        return f"refresh:{user_id}:0:{self._next()}"
+
+    def decode(self, token: str, expected_type: str) -> dict[str, Any]:
+        try:
+            token_type, user_id, superuser, _ = token.split(":")
+        except ValueError as exc:
+            raise AuthenticationError("Could not validate credentials") from exc
+        if token_type != expected_type:
+            raise AuthenticationError("Could not validate credentials")
+        return {"sub": user_id, "superuser": superuser == "1", "type": token_type}
+
+
+@dataclass
+class SentNotification:
+    email: str
+    booking_id: int
+    room_number: str
+    date_from: date
+    date_to: date
+    total_price: int
+
+
+@dataclass
+class FakeNotifier:
+    sent: list[SentNotification] = field(default_factory=list)
+    fail: bool = False
+
+    def booking_confirmed(self, **kwargs: Any) -> None:
+        if self.fail:
+            raise ConnectionError("broker is down")
+        self.sent.append(SentNotification(**kwargs))
+
+
+@dataclass
+class FixedClock:
+    current: date = date(2030, 1, 1)
+
+    def today(self) -> date:
+        return self.current

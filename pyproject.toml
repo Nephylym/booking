@@ -1,0 +1,53 @@
+[project]
+name = "booking"
+version = "2.0.0"
+description = "Hotel booking REST API built with FastAPI and Clean Architecture"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers"
+
+[tool.coverage.run]
+source = ["app"]
+omit = ["app/infrastructure/db/*", "app/infrastructure/notifications/celery_app.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["migrations/versions"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "S", "RUF", "ASYNC"]
+ignore = ["S101"]  # assert is fine for internal invariants and tests
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "tests"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+exclude = ["migrations/"]
+
+[[tool.mypy.overrides]]
+module = ["app.infrastructure.notifications.tasks"]
+disallow_untyped_decorators = false
+
+[[tool.mypy.overrides]]
+module = ["celery.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Test data uses entity ids that are Optional until saved.
+module = ["tests.*"]
+disable_error_code = ["arg-type", "index", "union-attr"]
