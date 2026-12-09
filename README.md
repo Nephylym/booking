@@ -8,6 +8,8 @@ A REST API for a hotel booking service. Hotel owners add hotels and rooms, and g
 
 The project follows **Clean Architecture**: business rules do not depend on FastAPI, the database, Redis or Celery. Because of that, the whole test suite runs on in-memory fakes, without a database or Docker.
 
+![Swagger UI with all endpoints](docs/images/swagger-ui.png)
+
 ## Features
 
 - **Auth**: registration, JWT access and refresh tokens (OAuth2 password flow), Argon2 password hashing, and sessions per device. Logout works for one session or for all of them, and it takes effect at once, also for access tokens.
