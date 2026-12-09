@@ -9,10 +9,11 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra --strict-markers"
+markers = ["integration: needs real PostgreSQL and Redis (TEST_DATABASE_URL, TEST_REDIS_URL)"]
 
 [tool.coverage.run]
 source = ["app"]
-omit = ["app/infrastructure/db/*", "app/infrastructure/notifications/celery_app.py"]
+omit = ["app/infrastructure/notifications/celery_app.py"]
 
 [tool.coverage.report]
 show_missing = true
