@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from app.application.dto import BookingQuote, BookingRequest, Page, Pagination
 from app.application.outbox import BOOKING_CONFIRMED, OutboxMessage
-from app.application.ports import Clock, UnitOfWork
-from app.domain.entities import Booking, StayPeriod
+from app.application.ports import BookingUnitOfWork, Clock
+from app.domain.entities import Booking, Room, StayPeriod, User
 from app.domain.exceptions import NotFoundError, RoomUnavailableError
 
 
 class BookingService:
-    def __init__(self, uow: UnitOfWork, clock: Clock) -> None:
+    def __init__(self, uow: BookingUnitOfWork, clock: Clock) -> None:
         self._uow = uow
         self._clock = clock
 
@@ -50,41 +50,41 @@ class BookingService:
             if user is None:
                 raise NotFoundError("User not found")
 
-            booking = Booking.create(room=room, user=user, period=period)
+            booking, charged_user = Booking.create(room=room, guest=user, period=period)
             booking = await uow.bookings.add(booking)
-            await uow.users.update(user)
-            assert booking.id is not None
+            await uow.users.update(charged_user)
             # Saved in the same transaction: the email goes out only if the booking does.
-            await uow.outbox.add(
-                OutboxMessage(
-                    topic=BOOKING_CONFIRMED,
-                    payload={
-                        "email": user.email,
-                        "booking_id": booking.id,
-                        "room_number": room.room_number,
-                        "date_from": booking.date_from.isoformat(),
-                        "date_to": booking.date_to.isoformat(),
-                        "total_price": booking.total_price,
-                    },
-                    created_at=self._clock.now(),
-                )
-            )
+            await uow.outbox.add(self._confirmation(booking, room, charged_user))
             await uow.commit()
         return booking
+
+    def _confirmation(self, booking: Booking, room: Room, guest: User) -> OutboxMessage:
+        return OutboxMessage(
+            topic=BOOKING_CONFIRMED,
+            payload={
+                "email": guest.email,
+                "booking_id": booking.require_id(),
+                "room_number": room.room_number,
+                "date_from": booking.date_from.isoformat(),
+                "date_to": booking.date_to.isoformat(),
+                "total_price": booking.total_price,
+            },
+            created_at=self._clock.now(),
+        )
 
     async def cancel(self, user_id: int, booking_id: int) -> Booking:
         async with self._uow as uow:
             booking = await uow.bookings.get(booking_id, for_update=True)
             # Do not reveal other users' bookings.
-            if booking is None or booking.user_id != user_id:
+            if booking is None or not booking.is_owned_by(user_id):
                 raise NotFoundError("Booking not found")
 
             user = await uow.users.get(user_id, for_update=True)
             if user is None:
                 raise NotFoundError("User not found")
 
-            booking.cancel(user, today=self._clock.today())
-            await uow.bookings.update(booking)
-            await uow.users.update(user)
+            cancelled, refunded_user = booking.cancel(user, today=self._clock.today())
+            await uow.bookings.update(cancelled)
+            await uow.users.update(refunded_user)
             await uow.commit()
-        return booking
+        return cancelled

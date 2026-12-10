@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date
 
 import pytest
@@ -5,14 +6,14 @@ import pytest
 from app.application.dto import BookingRequest, Pagination
 from app.application.outbox import BOOKING_CONFIRMED
 from app.application.services.bookings import BookingService
-from app.domain.entities import Room, User
+from app.domain.entities import Booking, Room, User
 from app.domain.exceptions import (
     InsufficientPointsError,
     NotFoundError,
     RoomUnavailableError,
     ValidationError,
 )
-from tests.fakes import FakeDatabase, FixedClock
+from tests.fakes import FakeDatabase, FakeUnitOfWork, FixedClock
 
 
 def request_for(room: Room, start: int = 10, end: int = 13) -> BookingRequest:
@@ -81,7 +82,7 @@ async def test_create_booking_without_points_changes_nothing(
     user: User,
     db: FakeDatabase,
 ) -> None:
-    db.users.rows[user.id].points = 100
+    db.users.rows[user.id] = replace(db.users.rows[user.id], points=100)
 
     with pytest.raises(InsufficientPointsError):
         await booking_service.create(user.id, request_for(room))
@@ -146,3 +147,17 @@ async def test_list_bookings_paginates(
 
     assert page.total == 3
     assert [b.date_from.day for b in page.items] == [12, 14]
+
+
+async def test_repository_refuses_overlap_even_if_check_is_skipped(
+    room: Room, user: User, db: FakeDatabase
+) -> None:
+    """Mirrors the Postgres exclusion constraint: the last line of defence."""
+    async with FakeUnitOfWork(db) as uow:
+        await uow.bookings.add(
+            Booking(room.id, user.id, date(2030, 1, 10), date(2030, 1, 13), 3, 0)
+        )
+        with pytest.raises(RoomUnavailableError):
+            await uow.bookings.add(
+                Booking(room.id, user.id, date(2030, 1, 12), date(2030, 1, 14), 2, 0)
+            )

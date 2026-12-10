@@ -57,14 +57,8 @@ class OutboxRepository(Protocol):
     async def update(self, message: OutboxMessage) -> OutboxMessage: ...
 
 
-class UnitOfWork(Protocol):
-    """Groups repository calls into a single transaction."""
-
-    users: UserRepository
-    hotels: HotelRepository
-    rooms: RoomRepository
-    bookings: BookingRepository
-    outbox: OutboxRepository
+class Transaction(Protocol):
+    """One database transaction. Uncommitted changes are rolled back on exit."""
 
     async def __aenter__(self) -> Self: ...
     async def __aexit__(
@@ -77,11 +71,61 @@ class UnitOfWork(Protocol):
     async def rollback(self) -> None: ...
 
 
+# Each service sees only the repositories it needs (Interface Segregation).
+# One SqlUnitOfWork satisfies all of them.
+
+
+class UsersUnitOfWork(Transaction, Protocol):
+    users: UserRepository
+
+
+class CatalogUnitOfWork(Transaction, Protocol):
+    hotels: HotelRepository
+    rooms: RoomRepository
+
+
+class BookingUnitOfWork(Transaction, Protocol):
+    users: UserRepository
+    rooms: RoomRepository
+    bookings: BookingRepository
+    outbox: OutboxRepository
+
+
+class OutboxUnitOfWork(Transaction, Protocol):
+    outbox: OutboxRepository
+
+
+class UnitOfWork(UsersUnitOfWork, CatalogUnitOfWork, BookingUnitOfWork, OutboxUnitOfWork, Protocol):
+    """Everything at once; used only where dependencies are wired together."""
+
+
 class Cache(Protocol):
     async def get(self, key: str) -> Any | None: ...
     async def set(self, key: str, value: Any, ttl_seconds: int) -> None: ...
     async def delete(self, key: str) -> None: ...
     async def delete_prefix(self, prefix: str) -> None: ...
+
+
+class SessionStore(Protocol):
+    """Login sessions: for each session, the id of its only valid refresh token.
+
+    This is state, not cache: it must live in storage that does not evict keys.
+    """
+
+    async def current_token(self, user_id: int, session_id: str) -> str | None: ...
+    async def save(
+        self, user_id: int, session_id: str, token_id: str, ttl_seconds: int
+    ) -> None: ...
+    async def revoke(self, user_id: int, session_id: str) -> None: ...
+    async def revoke_all(self, user_id: int) -> None: ...
+
+
+class CatalogInvalidator(Protocol):
+    """Told by write services when catalog data changed, so readers can drop stale copies."""
+
+    async def hotel_changed(self, hotel_id: int) -> None: ...
+    async def hotel_added(self) -> None: ...
+    async def rooms_changed(self, hotel_id: int) -> None: ...
 
 
 class RateLimiter(Protocol):

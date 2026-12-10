@@ -2,7 +2,12 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query, status
 
-from app.presentation.api.dependencies import CurrentUserDep, HotelServiceDep, PaginationDep
+from app.presentation.api.dependencies import (
+    CurrentUserDep,
+    HotelCatalogDep,
+    HotelServiceDep,
+    PaginationDep,
+)
 from app.presentation.api.schemas import (
     HotelCreateIn,
     HotelFiltersIn,
@@ -19,26 +24,26 @@ router = APIRouter(prefix="/hotels", tags=["Hotels"])
 async def list_hotels(
     filters: Annotated[HotelFiltersIn, Query()],
     page: PaginationDep,
-    hotels: HotelServiceDep,
+    catalog: HotelCatalogDep,
 ) -> object:
-    return await hotels.search(filters.to_dto(), page)
+    return await catalog.search(filters.to_dto(), page)
 
 
 @router.get("/my", response_model=PageOut[HotelOut])
 async def list_my_hotels(
-    current_user: CurrentUserDep, page: PaginationDep, hotels: HotelServiceDep
+    current_user: CurrentUserDep, page: PaginationDep, catalog: HotelCatalogDep
 ) -> object:
-    return await hotels.list_owned(current_user.id, page)
+    return await catalog.list_owned(current_user.id, page)
 
 
 @router.get("/{hotel_id}", response_model=HotelOut)
-async def get_hotel(hotel_id: int, hotels: HotelServiceDep) -> object:
-    return await hotels.get(hotel_id)
+async def get_hotel(hotel_id: int, catalog: HotelCatalogDep) -> object:
+    return await catalog.get(hotel_id)
 
 
 @router.get("/{hotel_id}/rooms", response_model=PageOut[RoomOut])
-async def list_hotel_rooms(hotel_id: int, page: PaginationDep, hotels: HotelServiceDep) -> object:
-    return await hotels.list_rooms(hotel_id, page)
+async def list_hotel_rooms(hotel_id: int, page: PaginationDep, catalog: HotelCatalogDep) -> object:
+    return await catalog.list_rooms(hotel_id, page)
 
 
 @router.post("", response_model=HotelOut, status_code=status.HTTP_201_CREATED)

@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://booking:booking@localhost:5432/booking"
     redis_cache_url: str = "redis://localhost:6379/0"
     redis_celery_url: str = "redis://localhost:6380/0"
+    # Sessions and rate limits are state, not cache: keep them in a Redis
+    # with maxmemory-policy noeviction.
+    redis_state_url: str = "redis://localhost:6380/1"
 
     secret_key: str = Field(min_length=32)
     access_token_minutes: int = 15

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import asdict, replace
-
 from app.application.dto import (
     AvailabilityQuery,
     AvailableRoom,
@@ -10,16 +8,18 @@ from app.application.dto import (
     Pagination,
     UpdateRoom,
 )
-from app.application.ports import Cache, Clock, UnitOfWork
-from app.application.services.hotels import hotel_rooms_prefix
+from app.application.ports import CatalogInvalidator, CatalogUnitOfWork, Clock
+from app.application.services.hotels import get_owned_hotel
 from app.domain.entities import Room, StayPeriod
-from app.domain.exceptions import NotFoundError, PermissionDeniedError
+from app.domain.exceptions import NotFoundError
 
 
 class RoomService:
-    def __init__(self, uow: UnitOfWork, cache: Cache, clock: Clock) -> None:
+    def __init__(
+        self, uow: CatalogUnitOfWork, invalidator: CatalogInvalidator, clock: Clock
+    ) -> None:
         self._uow = uow
-        self._cache = cache
+        self._invalidator = invalidator
         self._clock = clock
 
     async def search_available(
@@ -34,7 +34,7 @@ class RoomService:
 
         items = [
             AvailableRoom(
-                id=room.id,  # type: ignore[arg-type]  # persisted rooms always have an id
+                id=room.require_id(),
                 hotel_id=room.hotel_id,
                 room_number=room.room_number,
                 adults=room.adults,
@@ -57,41 +57,43 @@ class RoomService:
 
     async def create(self, owner_id: int, data: CreateRoom) -> Room:
         async with self._uow as uow:
-            await self._ensure_hotel_owner(uow, data.hotel_id, owner_id)
-            room = await uow.rooms.add(Room(**asdict(data)))
+            await get_owned_hotel(uow, data.hotel_id, owner_id)
+            room = await uow.rooms.add(
+                Room(
+                    hotel_id=data.hotel_id,
+                    room_number=data.room_number,
+                    adults=data.adults,
+                    children=data.children,
+                    bed=data.bed,
+                    price=data.price,
+                )
+            )
             await uow.commit()
 
-        await self._cache.delete_prefix(hotel_rooms_prefix(data.hotel_id))
+        await self._invalidator.rooms_changed(data.hotel_id)
         return room
 
     async def update(self, owner_id: int, room_id: int, data: UpdateRoom) -> Room:
         async with self._uow as uow:
-            room = await uow.rooms.get(room_id, for_update=True)
-            if room is None:
-                raise NotFoundError("Room not found")
-            await self._ensure_hotel_owner(uow, room.hotel_id, owner_id)
-            room = await uow.rooms.update(replace(room, **data.changes()))
+            room = await self._get_owned(uow, room_id, owner_id)
+            updated = await uow.rooms.update(room.with_details(**data.changes()))
             await uow.commit()
 
-        await self._cache.delete_prefix(hotel_rooms_prefix(room.hotel_id))
-        return room
+        await self._invalidator.rooms_changed(updated.hotel_id)
+        return updated
 
     async def delete(self, owner_id: int, room_id: int) -> None:
         async with self._uow as uow:
-            room = await uow.rooms.get(room_id, for_update=True)
-            if room is None:
-                raise NotFoundError("Room not found")
-            await self._ensure_hotel_owner(uow, room.hotel_id, owner_id)
-            room.is_active = False
-            await uow.rooms.update(room)
+            room = await self._get_owned(uow, room_id, owner_id)
+            await uow.rooms.update(room.deactivate())
             await uow.commit()
 
-        await self._cache.delete_prefix(hotel_rooms_prefix(room.hotel_id))
+        await self._invalidator.rooms_changed(room.hotel_id)
 
     @staticmethod
-    async def _ensure_hotel_owner(uow: UnitOfWork, hotel_id: int, owner_id: int) -> None:
-        hotel = await uow.hotels.get(hotel_id)
-        if hotel is None:
-            raise NotFoundError("Hotel not found")
-        if not hotel.is_owned_by(owner_id):
-            raise PermissionDeniedError("You are not the owner of this hotel")
+    async def _get_owned(uow: CatalogUnitOfWork, room_id: int, owner_id: int) -> Room:
+        room = await uow.rooms.get(room_id, for_update=True)
+        if room is None:
+            raise NotFoundError("Room not found")
+        await get_owned_hotel(uow, room.hotel_id, owner_id)
+        return room

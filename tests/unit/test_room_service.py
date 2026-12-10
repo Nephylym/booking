@@ -11,7 +11,8 @@ from app.application.dto import (
     UpdateRoom,
 )
 from app.application.services.bookings import BookingService
-from app.application.services.hotels import HotelService, hotel_rooms_prefix
+from app.application.services.catalog import CatalogCacheKeys, HotelCatalog
+from app.application.services.hotels import HotelService
 from app.application.services.rooms import RoomService
 from app.domain.entities import Hotel, Room, User
 from app.domain.exceptions import NotFoundError, PermissionDeniedError, ValidationError
@@ -44,14 +45,14 @@ async def test_create_room_requires_hotel_owner(
 
 async def test_create_room_invalidates_hotel_rooms_cache(
     room_service: RoomService,
-    hotel_service: HotelService,
+    hotel_catalog: HotelCatalog,
     hotel: Hotel,
     room: Room,
     user: User,
 ) -> None:
-    assert (await hotel_service.list_rooms(hotel.id, Pagination())).total == 1
+    assert (await hotel_catalog.list_rooms(hotel.id, Pagination())).total == 1
     await room_service.create(user.id, CreateRoom(hotel.id, "102", 1, "single", 50))
-    assert (await hotel_service.list_rooms(hotel.id, Pagination())).total == 2
+    assert (await hotel_catalog.list_rooms(hotel.id, Pagination())).total == 2
 
 
 async def test_update_room(room_service: RoomService, room: Room, user: User) -> None:
@@ -82,7 +83,7 @@ async def test_delete_room(
     await room_service.delete(user.id, room.id)
 
     assert db.rooms.rows[room.id].is_active is False
-    assert not any(k.startswith(hotel_rooms_prefix(room.hotel_id)) for k in cache.data)
+    assert not any(k.startswith(CatalogCacheKeys.rooms_prefix(room.hotel_id)) for k in cache.data)
     with pytest.raises(NotFoundError):
         await room_service.get(room.id)
 

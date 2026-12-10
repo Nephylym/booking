@@ -19,7 +19,7 @@ from sqlmodel.sql.expression import SelectOfScalar
 from app.application.dto import AvailabilityQuery, Page, Pagination
 from app.application.outbox import OutboxMessage
 from app.domain.entities import Booking, Hotel, Room, StayPeriod, User
-from app.domain.exceptions import AlreadyExistsError
+from app.infrastructure.db.errors import to_domain_error
 from app.infrastructure.db.tables import (
     BookingTable,
     HotelTable,
@@ -45,7 +45,7 @@ async def _save[RowT: SQLModel](
     try:
         await session.flush()
     except IntegrityError as exc:
-        raise AlreadyExistsError("Record conflicts with existing data") from exc
+        raise to_domain_error(exc) from exc
     return row
 
 

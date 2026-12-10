@@ -17,6 +17,7 @@ async def production_lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Build real infrastructure (Postgres, Redis, Celery, JWT) for the app."""
     from app.infrastructure.cache.rate_limiter import RedisRateLimiter
     from app.infrastructure.cache.redis_cache import RedisCache
+    from app.infrastructure.cache.session_store import RedisSessionStore
     from app.infrastructure.clock import SystemClock
     from app.infrastructure.config import get_settings
     from app.infrastructure.db.session import (
@@ -34,7 +35,9 @@ async def production_lifespan(app: FastAPI) -> AsyncIterator[None]:
     engine = create_engine(settings.database_url)
     session_factory = create_session_factory(engine)
     cache = RedisCache.from_url(settings.redis_cache_url)
+    state = RedisCache.from_url(settings.redis_state_url)  # no eviction
     await cache.ping()
+    await state.ping()
 
     app.state.container = Container(
         uow_factory=lambda: SqlUnitOfWork(session_factory),
@@ -46,16 +49,19 @@ async def production_lifespan(app: FastAPI) -> AsyncIterator[None]:
             settings.refresh_token_days,
         ),
         clock=SystemClock(),
-        rate_limiter=RedisRateLimiter(cache.client),
+        rate_limiter=RedisRateLimiter(state.client),
+        session_store=RedisSessionStore(state.client),
         readiness_checks={
             "database": lambda: ping_database(engine),
-            "redis": cache.ping,
+            "redis_cache": cache.ping,
+            "redis_state": state.ping,
         },
     )
     try:
         yield
     finally:
         await cache.close()
+        await state.close()
         await engine.dispose()
 
 

@@ -7,10 +7,17 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.application.dto import CreateHotel, CreateRoom, RegisterUser
-from app.application.services.auth import AuthService
 from app.application.services.bookings import BookingService
+from app.application.services.catalog import (
+    CachedHotelCatalog,
+    CatalogCacheInvalidator,
+    HotelCatalog,
+    HotelCatalogQueries,
+)
 from app.application.services.hotels import HotelService
+from app.application.services.login import LoginService, LoginThrottle
 from app.application.services.rooms import RoomService
+from app.application.services.sessions import SessionService
 from app.application.services.users import UserService
 from app.domain.entities import Hotel, Room, User
 from app.main import create_app
@@ -21,6 +28,7 @@ from tests.fakes import (
     FakeNotifier,
     FakePasswordHasher,
     FakeRateLimiter,
+    FakeSessionStore,
     FakeTokenService,
     FakeUnitOfWork,
     FixedClock,
@@ -70,6 +78,11 @@ def rate_limiter() -> FakeRateLimiter:
 
 
 @pytest.fixture
+def session_store() -> FakeSessionStore:
+    return FakeSessionStore()
+
+
+@pytest.fixture
 def container(
     uow_factory: Callable[[], FakeUnitOfWork],
     cache: FakeCache,
@@ -77,6 +90,7 @@ def container(
     tokens: FakeTokenService,
     clock: FixedClock,
     rate_limiter: FakeRateLimiter,
+    session_store: FakeSessionStore,
 ) -> Container:
     return Container(
         uow_factory=uow_factory,
@@ -85,6 +99,7 @@ def container(
         tokens=tokens,
         clock=clock,
         rate_limiter=rate_limiter,
+        session_store=session_store,
     )
 
 
@@ -92,45 +107,55 @@ def container(
 
 
 @pytest.fixture
-def auth_service(container: Container) -> AuthService:
-    c = container
-    return AuthService(c.uow_factory(), c.hasher, c.tokens, c.cache, c.rate_limiter)
+def user_service(container: Container) -> UserService:
+    return UserService(container.uow_factory(), container.hasher, container.session_store)
 
 
 @pytest.fixture
-def user_service(container: Container) -> UserService:
-    return UserService(container.uow_factory(), container.hasher)
+def session_service(container: Container) -> SessionService:
+    return SessionService(container.uow_factory(), container.tokens, container.session_store)
+
+
+@pytest.fixture
+def login_service(container: Container, session_service: SessionService) -> LoginService:
+    c = container
+    return LoginService(c.uow_factory(), c.hasher, LoginThrottle(c.rate_limiter), session_service)
+
+
+@pytest.fixture
+def hotel_catalog(container: Container) -> HotelCatalog:
+    return CachedHotelCatalog(HotelCatalogQueries(container.uow_factory()), container.cache)
 
 
 @pytest.fixture
 def hotel_service(container: Container) -> HotelService:
-    return HotelService(container.uow_factory(), container.cache)
+    return HotelService(container.uow_factory(), CatalogCacheInvalidator(container.cache))
 
 
 @pytest.fixture
 def room_service(container: Container) -> RoomService:
-    return RoomService(container.uow_factory(), container.cache, container.clock)
+    c = container
+    return RoomService(c.uow_factory(), CatalogCacheInvalidator(c.cache), c.clock)
 
 
 @pytest.fixture
 def booking_service(container: Container) -> BookingService:
-    c = container
-    return BookingService(c.uow_factory(), c.clock)
+    return BookingService(container.uow_factory(), container.clock)
 
 
 # ---------- ready-made data ----------
 
 
 @pytest.fixture
-async def user(auth_service: AuthService) -> User:
-    return await auth_service.register(
+async def user(user_service: UserService) -> User:
+    return await user_service.register(
         RegisterUser("Nikita", "Test", "", "owner@example.com", "password1")
     )
 
 
 @pytest.fixture
-async def other_user(auth_service: AuthService) -> User:
-    return await auth_service.register(
+async def other_user(user_service: UserService) -> User:
+    return await user_service.register(
         RegisterUser("Other", "User", "", "other@example.com", "password1")
     )
 

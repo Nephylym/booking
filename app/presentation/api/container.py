@@ -10,6 +10,7 @@ from app.application.ports import (
     Clock,
     PasswordHasher,
     RateLimiter,
+    SessionStore,
     TokenService,
     UnitOfWork,
 )
@@ -23,5 +24,6 @@ class Container:
     tokens: TokenService
     clock: Clock
     rate_limiter: RateLimiter
+    session_store: SessionStore
     # Named dependency checks for /health/ready; each raises if the dependency is down.
     readiness_checks: dict[str, Callable[[], Awaitable[object]]] = field(default_factory=dict)

@@ -14,7 +14,7 @@ from app.application.ports import (
     RoomRepository,
     UserRepository,
 )
-from app.domain.exceptions import AlreadyExistsError
+from app.infrastructure.db.errors import to_domain_error
 from app.infrastructure.db.repositories import (
     SqlBookingRepository,
     SqlHotelRepository,
@@ -59,7 +59,7 @@ class SqlUnitOfWork:
             await self._session.commit()
         except IntegrityError as exc:
             await self._session.rollback()
-            raise AlreadyExistsError("Record conflicts with existing data") from exc
+            raise to_domain_error(exc) from exc
 
     async def rollback(self) -> None:
         assert self._session is not None

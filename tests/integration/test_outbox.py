@@ -25,10 +25,11 @@ async def test_round_trip_and_pending_filter(sql_uow_factory: UowFactory) -> Non
         first, second, third = await uow.outbox.fetch_pending(limit=10, max_attempts=5)
         assert first.payload == {"n": 0}
         assert first.created_at == NOW
-        first.processed_at = NOW
-        second.attempts = 5  # exhausted
-        await uow.outbox.update(first)
-        await uow.outbox.update(second)
+        await uow.outbox.update(first.mark_delivered(NOW))
+        exhausted = second
+        for _ in range(5):
+            exhausted = exhausted.mark_failed("boom")
+        await uow.outbox.update(exhausted)
         await uow.commit()
 
     async with sql_uow_factory() as uow:
