@@ -5,6 +5,8 @@ x-app: &app
     DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
     REDIS_CACHE_URL: redis://redis_cache:6379/0
     REDIS_CELERY_URL: redis://redis_celery:6379/0
+    # Sessions and rate limits: this Redis never evicts keys (unlike the cache).
+    REDIS_STATE_URL: redis://redis_celery:6379/1
   depends_on:
     db:
       condition: service_healthy

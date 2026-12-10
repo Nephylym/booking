@@ -1,8 +1,8 @@
 # Booking API
 
 [![CI](https://github.com/Nephylym/booking/actions/workflows/ci.yml/badge.svg)](https://github.com/Nephylym/booking/actions/workflows/ci.yml)
-![Coverage](https://img.shields.io/badge/coverage-91%25-brightgreen)
-![Tests](https://img.shields.io/badge/tests-174%20passing-brightgreen)
+![Coverage](https://img.shields.io/badge/coverage-92%25-brightgreen)
+![Tests](https://img.shields.io/badge/tests-202%20passing-brightgreen)
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688)
 
@@ -14,7 +14,7 @@ The project follows **Clean Architecture**: business rules do not depend on Fast
 
 ## Features
 
-- **Auth**: registration, JWT access and refresh tokens (OAuth2 password flow), Argon2 password hashing, and sessions per device. Logout works for one session or for all of them, and it takes effect at once, also for access tokens.
+- **Auth**: registration, JWT access and refresh tokens (OAuth2 password flow), Argon2 password hashing, and sessions per device. Logout works for one session or for all of them, and it takes effect at once, also for access tokens. Changing the password signs the user out everywhere.
 - **Refresh token reuse detection**: refresh tokens rotate on every use, and each session keeps only its newest token valid. If an old token is presented again, it was probably stolen, so the whole session is revoked for both the thief and the owner.
 - **Login rate limiting**: 5 failed attempts per email or 20 per IP within 15 minutes, after which login answers `429`.
 - **Hotels**: create, update and soft-delete hotels; filter them by country, city, grade, restaurant and gym. Only the owner can change a hotel.
@@ -45,16 +45,17 @@ The project follows **Clean Architecture**: business rules do not depend on Fast
 ```
 app/
 ├── domain/            # Entities and business rules (pure Python)
-│   ├── entities.py    #   User, Hotel, Room, Booking, StayPeriod
+│   ├── entities.py    #   Immutable User, Hotel, Room, Booking, StayPeriod
 │   └── exceptions.py  #   NotFoundError, RoomUnavailableError, ...
 ├── application/       # Use cases; depend only on the domain and on ports
-│   ├── ports.py       #   Interfaces: repositories, UnitOfWork, Cache, TokenService, ...
+│   ├── ports.py       #   Interfaces: repositories, narrow units of work, SessionStore, Cache, ...
 │   ├── dto.py         #   Input/output data of use cases
 │   ├── outbox.py      #   OutboxMessage and topics
-│   └── services/      #   Auth, User, Hotel, Room, Booking services and the OutboxRelay
+│   └── services/      #   Login, Session, User, HotelCatalog (+ cache decorator),
+│                      #   Hotel, Room, Booking services and the OutboxRelay
 ├── infrastructure/    # Implementations of the ports
-│   ├── db/            #   SQLModel tables, repositories, SqlUnitOfWork
-│   ├── cache/         #   RedisCache
+│   ├── db/            #   SQLModel tables and constraints, repositories, SqlUnitOfWork
+│   ├── cache/         #   RedisCache, RedisSessionStore, RedisRateLimiter
 │   ├── security/      #   JWT and Argon2
 │   ├── notifications/ #   Celery app, email task, notifier
 │   └── outbox_worker.py # Relay process: outbox table -> Celery
@@ -63,6 +64,43 @@ app/
 ```
 
 Dependencies point inward, from `presentation` and `infrastructure` to `application` and then `domain`. The application layer works with interfaces such as `UnitOfWork`, `Cache` and `RateLimiter`. `create_app()` passes in either the real implementations (Postgres, Redis, Celery) or, in tests, in-memory fakes.
+
+## Design principles
+
+### SOLID
+
+- **Single responsibility.** Each class has one reason to change.
+  - `LoginService` checks credentials, `LoginThrottle` holds the brute-force policy, `SessionService` manages sessions and tokens, and `UserService` manages accounts.
+  - Catalog reads (`HotelCatalogQueries`) are separate from writes (`HotelService`, `RoomService`). Caching is a separate decorator (`CachedHotelCatalog`).
+- **Open/closed.** New behaviour comes from new classes, not edits to existing ones. Examples: another `Cache` or `BookingNotifier` implementation, a new outbox topic handler, or a new row in the error-to-HTTP table.
+- **Liskov substitution.** The same services run against in-memory fakes in unit tests and against PostgreSQL and Redis in integration tests. The fake booking repository even enforces the same no-overlap rule as the database.
+- **Interface segregation.** Ports are small: `SessionStore`, `RateLimiter`, `PasswordHasher`, `Clock`, and others. Each service also asks only for the repositories it uses: `UsersUnitOfWork`, `CatalogUnitOfWork`, `BookingUnitOfWork` or `OutboxUnitOfWork`. One `SqlUnitOfWork` satisfies them all.
+- **Dependency inversion.** Services depend on `Protocol` ports. Concrete classes are chosen in one place, `create_app()`.
+
+### Object-oriented domain model
+
+Entities are immutable (`frozen` dataclasses), and their behaviour lives with their data.
+
+- `user.charge(amount)` returns a new `User` with the lower balance, or raises `InsufficientPointsError`.
+- `Booking.create(room, guest, period)` returns the booking and the charged guest.
+- `booking.cancel(guest, today)` refuses to cancel once the stay has started.
+- `hotel.with_details(...)` lets the owner edit details, but the location and owner cannot change.
+
+Nothing can write `user.points = -500` from outside. Every object re-checks its invariants when it is built, so an invalid entity cannot exist.
+
+### ACID and integrity
+
+- **Atomicity.** A booking is one transaction: lock the room, check for overlaps, charge the guest, insert the booking, and insert the outbox email. Any failure rolls back all of it.
+- **Consistency.** The most important rules are also enforced by PostgreSQL itself, so a bug in the code cannot break them:
+  - an exclusion constraint (`btree_gist`) means two active bookings of one room can never overlap;
+  - `CHECK` constraints mean balances are never negative, hotel grades stay within 1–5, prices are never negative, and booking dates and nights agree.
+  - Violations come back as domain errors, for example `409 Room is already booked`.
+- **Isolation.** `SELECT … FOR UPDATE` serialises concurrent bookings of the same room, and the outbox relay uses `SKIP LOCKED`. Two tests cover races: one through the service and one that bypasses it, where the database constraint is what stops the double booking.
+- **Durability.** PostgreSQL writes everything to its WAL first, and the outbox makes the confirmation email survive a broker outage.
+
+What is not transactional, on purpose:
+- Cache invalidation runs after commit, so a stale cache entry can live until its TTL of 5–10 minutes.
+- Emails are delivered at least once.
 
 ## Getting started
 
@@ -111,7 +149,9 @@ All settings come from environment variables or from `.env`. See [`.env.example`
 | --- | --- |
 | `SECRET_KEY` | JWT signing key, at least 32 characters (`openssl rand -hex 32`) |
 | `DATABASE_URL` | `postgresql+asyncpg://user:password@host:5432/db` |
-| `REDIS_CACHE_URL` / `REDIS_CELERY_URL` | Redis for the cache and login rate limits, and Redis for the Celery broker |
+| `REDIS_CACHE_URL` | Redis for the cache (may evict keys) |
+| `REDIS_CELERY_URL` | Redis for the Celery broker |
+| `REDIS_STATE_URL` | Redis for sessions and login rate limits; must use `maxmemory-policy noeviction` |
 | `ACCESS_TOKEN_MINUTES` / `REFRESH_TOKEN_DAYS` | Token lifetimes (15 minutes and 7 days by default) |
 | `LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING` or `ERROR` |
 | `SMTP_HOST`, `SMTP_PORT`, `EMAIL_SENDER`, `SMTP_PASSWORD` | SMTP settings for confirmation emails |
@@ -195,7 +235,7 @@ sum(increase(http_requests_total{route="/auth/login",status="429"}[1h]))
 
 ## Tests and code quality
 
-**174 tests, 91% coverage.** CI fails the build if coverage drops below 90%.
+**202 tests, 92% coverage.** CI fails the build if coverage drops below 90%.
 
 ```bash
 pytest                # unit and API tests: no database or Redis needed
