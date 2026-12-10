@@ -1,6 +1,8 @@
 import pytest
 
 from app.application.dto import UpdateUser
+from app.application.services.login import LoginService
+from app.application.services.sessions import SessionService
 from app.application.services.users import UserService
 from app.domain.entities import User
 from app.domain.exceptions import AlreadyExistsError, AuthenticationError, NotFoundError
@@ -43,3 +45,31 @@ async def test_change_password_requires_current_password(
     with pytest.raises(AuthenticationError):
         await user_service.change_password(user.id, "wrong", "newpassword")
     assert db.users.rows[user.id].hashed_password == "hashed:password1"
+
+
+async def test_change_password_signs_out_everywhere(
+    user_service: UserService,
+    login_service: LoginService,
+    session_service: SessionService,
+    user: User,
+) -> None:
+    pair = await login_service.login("owner@example.com", "password1")
+
+    await user_service.change_password(user.id, "password1", "newpassword")
+
+    with pytest.raises(AuthenticationError):
+        await session_service.authenticate(pair.access_token)
+    with pytest.raises(AuthenticationError):
+        await session_service.refresh(pair.refresh_token)
+
+
+async def test_update_profile_does_not_touch_other_fields(
+    user_service: UserService, user: User, db: FakeDatabase
+) -> None:
+    await user_service.update_profile(user.id, UpdateUser(surname="New"))
+    stored = db.users.rows[user.id]
+    assert (stored.surname, stored.points, stored.hashed_password) == (
+        "New",
+        user.points,
+        user.hashed_password,
+    )

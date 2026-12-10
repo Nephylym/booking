@@ -20,6 +20,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 import app.infrastructure.db.tables  # noqa: F401  (registers tables)
 from app.infrastructure.cache.rate_limiter import RedisRateLimiter
 from app.infrastructure.cache.redis_cache import RedisCache
+from app.infrastructure.cache.session_store import RedisSessionStore
 from app.infrastructure.db.session import create_engine, create_session_factory
 from app.infrastructure.db.uow import SqlUnitOfWork
 
@@ -47,6 +48,7 @@ def _schema() -> None:
     async def create() -> None:
         engine = create_engine(DATABASE_URL)
         async with engine.begin() as connection:
+            await connection.execute(text("CREATE EXTENSION IF NOT EXISTS btree_gist"))
             await connection.run_sync(SQLModel.metadata.create_all)
         await engine.dispose()
 
@@ -93,3 +95,8 @@ def redis_cache(redis_client: redis.Redis) -> RedisCache:
 @pytest.fixture
 def redis_limiter(redis_client: redis.Redis) -> RedisRateLimiter:
     return RedisRateLimiter(redis_client)
+
+
+@pytest.fixture
+def redis_sessions(redis_client: redis.Redis) -> RedisSessionStore:
+    return RedisSessionStore(redis_client)

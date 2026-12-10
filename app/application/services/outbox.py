@@ -6,14 +6,12 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
-from app.application.outbox import BOOKING_CONFIRMED
-from app.application.ports import BookingNotifier, Clock, UnitOfWork
+from app.application.outbox import BOOKING_CONFIRMED, OutboxMessage
+from app.application.ports import BookingNotifier, Clock, OutboxUnitOfWork
 
 logger = logging.getLogger(__name__)
 
 Handler = Callable[[dict[str, Any]], Awaitable[None]]
-
-MAX_ERROR_LENGTH = 500
 
 
 def default_handlers(notifier: BookingNotifier) -> dict[str, Handler]:
@@ -41,7 +39,7 @@ class OutboxRelay:
 
     def __init__(
         self,
-        uow: UnitOfWork,
+        uow: OutboxUnitOfWork,
         handlers: Mapping[str, Handler],
         clock: Clock,
         batch_size: int = 50,
@@ -65,23 +63,24 @@ class OutboxRelay:
                     await handler(message.payload)
                 except Exception as exc:
                     failed += 1
-                    message.attempts += 1
-                    message.last_error = repr(exc)[:MAX_ERROR_LENGTH]
-                    level = (
-                        logging.ERROR if message.attempts >= self._max_attempts else logging.WARNING
-                    )
-                    logger.log(
-                        level,
-                        "Outbox message %s (%s) failed, attempt %s/%s: %s",
-                        message.id,
-                        message.topic,
-                        message.attempts,
-                        self._max_attempts,
-                        message.last_error,
-                    )
+                    message = message.mark_failed(repr(exc))
+                    self._log_failure(message)
                 else:
                     sent += 1
-                    message.processed_at = self._clock.now()
+                    message = message.mark_delivered(self._clock.now())
                 await uow.outbox.update(message)
             await uow.commit()
         return RelayResult(sent=sent, failed=failed)
+
+    def _log_failure(self, message: OutboxMessage) -> None:
+        exhausted = message.attempts >= self._max_attempts
+        logger.log(
+            logging.ERROR if exhausted else logging.WARNING,
+            "Outbox message %s (%s) failed, attempt %s/%s%s: %s",
+            message.id,
+            message.topic,
+            message.attempts,
+            self._max_attempts,
+            "; giving up" if exhausted else "",
+            message.last_error,
+        )

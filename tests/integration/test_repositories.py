@@ -1,11 +1,16 @@
+import asyncio
 from collections.abc import Callable
 from datetime import date
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.application.dto import AvailabilityQuery, Pagination
-from app.domain.entities import Booking, Hotel, Room, User
-from app.domain.exceptions import AlreadyExistsError
+from app.domain.entities import Booking, Hotel, Room, StayPeriod, User
+from app.domain.exceptions import AlreadyExistsError, RoomUnavailableError, ValidationError
+from app.infrastructure.db.errors import to_domain_error
 from app.infrastructure.db.uow import SqlUnitOfWork
 
 UowFactory = Callable[[], SqlUnitOfWork]
@@ -90,8 +95,7 @@ async def test_soft_deleted_rows_are_hidden(sql_uow_factory: UowFactory) -> None
     _, hotel, room = await seed(sql_uow_factory)
 
     async with sql_uow_factory() as uow:
-        hotel.is_active = False
-        await uow.hotels.update(hotel)
+        await uow.hotels.update(hotel.deactivate())
         await uow.rooms.deactivate_by_hotel(hotel.id)
         await uow.commit()
 
@@ -119,13 +123,13 @@ async def test_bookings_overlap_and_listing(sql_uow_factory: UowFactory) -> None
     async with sql_uow_factory() as uow:
         page = await uow.bookings.list_by_user(user.id, Pagination(limit=2))
         overlap = await uow.bookings.has_overlap(
-            room.id, Booking(0, 0, date(2030, 1, 11), date(2030, 1, 13), 0, 0).period
+            room.id, StayPeriod(date(2030, 1, 11), date(2030, 1, 13))
         )
         back_to_back = await uow.bookings.has_overlap(
-            room.id, Booking(0, 0, date(2030, 1, 12), date(2030, 1, 14), 0, 0).period
+            room.id, StayPeriod(date(2030, 1, 12), date(2030, 1, 14))
         )
         over_cancelled = await uow.bookings.has_overlap(
-            room.id, Booking(0, 0, date(2030, 2, 2), date(2030, 2, 3), 0, 0).period
+            room.id, StayPeriod(date(2030, 2, 2), date(2030, 2, 3))
         )
         assert await uow.bookings.get(cancelled.id) is None
 
@@ -170,3 +174,77 @@ async def test_search_available_rooms(sql_uow_factory: UowFactory) -> None:
     assert [r.id for r in by_hotel.items] == [family.id]
     assert too_many.total == 0
     assert (paged.total, [r.id for r in paged.items]) == (2, [room.id])
+
+
+# ---------- constraints enforced by PostgreSQL itself ----------
+
+
+async def test_database_refuses_overlapping_bookings(sql_uow_factory: UowFactory) -> None:
+    """Even code that skips the overlap check cannot double-book a room."""
+    user, _, room = await seed(sql_uow_factory)
+    async with sql_uow_factory() as uow:
+        await uow.bookings.add(
+            Booking(room.id, user.id, date(2030, 1, 10), date(2030, 1, 13), 3, 0)
+        )
+        await uow.commit()
+
+    async with sql_uow_factory() as uow:
+        with pytest.raises(RoomUnavailableError):
+            await uow.bookings.add(
+                Booking(room.id, user.id, date(2030, 1, 12), date(2030, 1, 14), 2, 0)
+            )
+
+    # Back-to-back stays and cancelled bookings do not count as overlaps.
+    async with sql_uow_factory() as uow:
+        await uow.bookings.add(
+            Booking(room.id, user.id, date(2030, 1, 13), date(2030, 1, 15), 2, 0)
+        )
+        await uow.bookings.add(
+            Booking(room.id, user.id, date(2030, 1, 10), date(2030, 1, 12), 2, 0, is_active=False)
+        )
+        await uow.commit()
+
+
+async def test_concurrent_inserts_without_row_lock(sql_uow_factory: UowFactory) -> None:
+    """Two transactions insert the same dates at once: the constraint lets one win."""
+    user, _, room = await seed(sql_uow_factory)
+
+    async def insert() -> str:
+        try:
+            async with sql_uow_factory() as uow:
+                await uow.bookings.add(
+                    Booking(room.id, user.id, date(2030, 3, 1), date(2030, 3, 4), 3, 0)
+                )
+                await asyncio.sleep(0.05)  # keep both transactions open at once
+                await uow.commit()
+            return "saved"
+        except RoomUnavailableError:
+            return "refused"
+
+    assert sorted(await asyncio.gather(insert(), insert())) == ["refused", "saved"]
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("UPDATE users SET points = -1", ValidationError),
+        ("UPDATE hotels SET grade = 6", ValidationError),
+        ("UPDATE rooms SET price = -5", ValidationError),
+        (
+            "INSERT INTO users (name, surname, patronymic, email, hashed_password, is_superuser,"
+            " points) VALUES ('a', 'b', '', 'a@example.com', 'h', false, 0)",
+            AlreadyExistsError,
+        ),
+    ],
+)
+async def test_check_constraints(
+    sql_uow_factory: UowFactory,
+    engine: AsyncEngine,
+    statement: str,
+    expected: type[Exception],
+) -> None:
+    await seed(sql_uow_factory)
+    with pytest.raises(IntegrityError) as error:
+        async with engine.begin() as connection:
+            await connection.execute(text(statement))
+    assert isinstance(to_domain_error(error.value), expected)

@@ -19,11 +19,13 @@ from app.application.ports import (
     UserRepository,
 )
 from app.domain.entities import Booking, Hotel, Room, StayPeriod, User
-from app.domain.exceptions import AuthenticationError
+from app.domain.exceptions import AuthenticationError, RoomUnavailableError
 
 
 class _HasId(Protocol):
-    id: int | None
+    @property
+    def id(self) -> int | None: ...
+    def with_id(self, entity_id: int) -> Self: ...
 
 
 class _Table[T: _HasId]:
@@ -35,10 +37,11 @@ class _Table[T: _HasId]:
 
     def save(self, entity: T) -> T:
         if entity.id is None:
-            entity.id = self._next_id
+            entity = entity.with_id(self._next_id)
             self._next_id += 1
-        self.rows[entity.id] = copy.deepcopy(entity)
-        return copy.deepcopy(entity)
+        assert entity.id is not None
+        self.rows[entity.id] = entity  # entities are immutable: no copy needed
+        return entity
 
     def find(self, entity_id: int) -> T | None:
         row = self.rows.get(entity_id)
@@ -133,8 +136,7 @@ class FakeRoomRepository:
     async def deactivate_by_hotel(self, hotel_id: int) -> None:
         for room in self._t.all():
             if room.hotel_id == hotel_id:
-                room.is_active = False
-                self._t.save(room)
+                self._t.save(room.deactivate())
 
     async def search_available(self, query: AvailabilityQuery, page: Pagination) -> Page[Room]:
         period = StayPeriod(query.date_from, query.date_to)
@@ -163,13 +165,28 @@ class FakeRoomRepository:
 
 
 class FakeBookingRepository:
+    """Also enforces the database rule that active bookings of a room never overlap."""
+
     def __init__(self, table: _Table[Booking]) -> None:
         self._t = table
 
+    def _check_no_overlap(self, booking: Booking) -> None:
+        clash = any(
+            other.id != booking.id
+            and other.is_active
+            and other.room_id == booking.room_id
+            and other.period.overlaps(booking.period)
+            for other in self._t.all()
+        )
+        if booking.is_active and clash:
+            raise RoomUnavailableError("Room is already booked for these dates")
+
     async def add(self, booking: Booking) -> Booking:
+        self._check_no_overlap(booking)
         return self._t.save(booking)
 
     async def update(self, booking: Booking) -> Booking:
+        self._check_no_overlap(booking)
         return self._t.save(booking)
 
     async def get(self, booking_id: int, *, for_update: bool = False) -> Booking | None:
@@ -280,6 +297,26 @@ class FakeRateLimiter:
     def expire_all(self) -> None:
         self.counts.clear()
         self.windows.clear()
+
+
+class FakeSessionStore:
+    def __init__(self) -> None:
+        self.sessions: dict[tuple[int, str], str] = {}
+        self.ttls: dict[tuple[int, str], int] = {}
+
+    async def current_token(self, user_id: int, session_id: str) -> str | None:
+        return self.sessions.get((user_id, session_id))
+
+    async def save(self, user_id: int, session_id: str, token_id: str, ttl_seconds: int) -> None:
+        self.sessions[(user_id, session_id)] = token_id
+        self.ttls[(user_id, session_id)] = ttl_seconds
+
+    async def revoke(self, user_id: int, session_id: str) -> None:
+        self.sessions.pop((user_id, session_id), None)
+
+    async def revoke_all(self, user_id: int) -> None:
+        for key in [k for k in self.sessions if k[0] == user_id]:
+            del self.sessions[key]
 
 
 class FakePasswordHasher:

@@ -2,6 +2,7 @@ import redis.asyncio as redis
 
 from app.infrastructure.cache.rate_limiter import RedisRateLimiter
 from app.infrastructure.cache.redis_cache import RedisCache
+from app.infrastructure.cache.session_store import RedisSessionStore
 
 
 async def test_cache_round_trip_and_prefix_delete(redis_cache: RedisCache) -> None:
@@ -37,3 +38,20 @@ async def test_rate_limiter_window(
 
     await redis_limiter.reset("login:email:a")
     assert await redis_limiter.attempts("login:email:a") == 0
+
+
+async def test_session_store(redis_sessions: RedisSessionStore, redis_client: redis.Redis) -> None:
+    await redis_sessions.save(1, "phone", "t1", ttl_seconds=600)
+    await redis_sessions.save(1, "laptop", "t2", ttl_seconds=600)
+    await redis_sessions.save(2, "phone", "t3", ttl_seconds=600)
+
+    assert await redis_sessions.current_token(1, "phone") == "t1"
+    assert 0 < await redis_client.ttl("session:1:phone") <= 600
+
+    await redis_sessions.revoke(1, "phone")
+    assert await redis_sessions.current_token(1, "phone") is None
+    assert await redis_sessions.current_token(1, "laptop") == "t2"
+
+    await redis_sessions.revoke_all(1)
+    assert await redis_sessions.current_token(1, "laptop") is None
+    assert await redis_sessions.current_token(2, "phone") == "t3"  # other users untouched

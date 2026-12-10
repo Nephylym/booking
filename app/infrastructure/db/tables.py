@@ -3,13 +3,19 @@
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import Column, DateTime, Index
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import CheckConstraint, Column, DateTime, Index, text
+from sqlalchemy.dialects.postgresql import JSONB, ExcludeConstraint
 from sqlmodel import Field, SQLModel
+
+SQLModel.metadata.naming_convention = {
+    "ix": "ix_%(column_0_label)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+}
 
 
 class UserTable(SQLModel, table=True):
     __tablename__ = "users"
+    __table_args__ = (CheckConstraint("points >= 0", name="points_not_negative"),)
 
     id: int | None = Field(default=None, primary_key=True)
     name: str = Field(index=True)
@@ -23,6 +29,7 @@ class UserTable(SQLModel, table=True):
 
 class HotelTable(SQLModel, table=True):
     __tablename__ = "hotels"
+    __table_args__ = (CheckConstraint("grade BETWEEN 1 AND 5", name="grade_range"),)
 
     id: int | None = Field(default=None, primary_key=True)
     name: str = Field(index=True, unique=True)
@@ -38,6 +45,10 @@ class HotelTable(SQLModel, table=True):
 
 class RoomTable(SQLModel, table=True):
     __tablename__ = "rooms"
+    __table_args__ = (
+        CheckConstraint("price >= 0", name="price_not_negative"),
+        CheckConstraint("adults >= 1 AND children >= 0", name="guests_valid"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     hotel_id: int = Field(foreign_key="hotels.id", index=True)
@@ -51,6 +62,20 @@ class RoomTable(SQLModel, table=True):
 
 class BookingTable(SQLModel, table=True):
     __tablename__ = "bookings"
+    __table_args__ = (
+        CheckConstraint("date_from < date_to", name="dates_ordered"),
+        CheckConstraint("total_days = date_to - date_from", name="total_days_match"),
+        CheckConstraint("total_price >= 0", name="price_not_negative"),
+        # The database itself refuses two active bookings of one room on
+        # overlapping dates, even if application code has a bug.
+        ExcludeConstraint(
+            ("room_id", "="),
+            (text("daterange(date_from, date_to, '[)')"), "&&"),
+            name="no_overlapping_bookings",
+            using="gist",
+            where=text("is_active"),
+        ),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     room_id: int = Field(foreign_key="rooms.id", index=True)
