@@ -6,6 +6,7 @@ tests provide in-memory fakes.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, datetime
 from types import TracebackType
 from typing import Any, Protocol, Self
@@ -56,6 +57,9 @@ class OutboxRepository(Protocol):
         ...
 
     async def update(self, message: OutboxMessage) -> OutboxMessage: ...
+    async def update_many(self, messages: Sequence[OutboxMessage]) -> None:
+        """Write a batch of already-saved messages at once."""
+        ...
 
 
 class Transaction(Protocol):

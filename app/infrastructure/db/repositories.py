@@ -6,11 +6,11 @@ Repositories translate between table rows and domain entities. Soft-deleted rows
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from typing import Any
 
-from sqlalchemy import exists, func, update
+from sqlalchemy import exists, func, inspect, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -19,6 +19,7 @@ from sqlmodel.sql.expression import SelectOfScalar
 from app.application.dto import AvailabilityQuery, Page, Pagination
 from app.application.outbox import OutboxMessage
 from app.domain.entities import Booking, Hotel, Room, StayPeriod, User
+from app.domain.exceptions import NotFoundError
 from app.infrastructure.db.errors import to_domain_error
 from app.infrastructure.db.tables import (
     BookingTable,
@@ -31,22 +32,37 @@ from app.infrastructure.db.tables import (
 HOTEL_FILTER_FIELDS = {"country", "city", "grade", "restaurant", "gym"}
 
 
-async def _save[RowT: SQLModel](
+async def _insert[RowT: SQLModel](
     session: AsyncSession, row_type: type[RowT], data: dict[str, Any]
 ) -> RowT:
-    """Insert a new row or update an existing one, then flush to get the id."""
-    row_id = data.get("id")
-    row = await session.get(row_type, row_id) if row_id is not None else None
-    if row is None:
-        row = row_type(**data)
-    else:
-        row.sqlmodel_update(data)
+    """Insert a new row and flush, so the database assigns its id."""
+    row = row_type(**{k: v for k, v in data.items() if k != "id"})
     session.add(row)
     try:
         await session.flush()
     except IntegrityError as exc:
         raise to_domain_error(exc) from exc
     return row
+
+
+async def _update(session: AsyncSession, row_type: type[SQLModel], data: dict[str, Any]) -> None:
+    """Write an existing row in one UPDATE by primary key, with no SELECT first.
+
+    It is an ORM-enabled UPDATE, so rows already loaded in this session are
+    synchronised and later reads in the same transaction see the new values.
+    """
+    row_id = data.get("id")
+    if row_id is None:
+        raise ValueError(f"Cannot update a {row_type.__name__} without an id")
+    values = {k: v for k, v in data.items() if k != "id"}
+    primary_key = inspect(row_type).primary_key[0]
+    statement = update(row_type).where(primary_key == row_id).values(**values)
+    try:
+        result = await session.exec(statement)
+    except IntegrityError as exc:
+        raise to_domain_error(exc) from exc
+    if result.rowcount == 0:
+        raise NotFoundError(f"{row_type.__name__} {row_id} does not exist")
 
 
 async def _paginate[RowT: SQLModel, EntityT](
@@ -79,10 +95,11 @@ class SqlUserRepository:
         )
 
     async def add(self, user: User) -> User:
-        return self._to_entity(await _save(self._session, UserTable, asdict(user)))
+        return self._to_entity(await _insert(self._session, UserTable, asdict(user)))
 
     async def update(self, user: User) -> User:
-        return await self.add(user)
+        await _update(self._session, UserTable, asdict(user))
+        return user
 
     async def get(self, user_id: int, *, for_update: bool = False) -> User | None:
         query = select(UserTable).where(UserTable.id == user_id)
@@ -106,10 +123,11 @@ class SqlHotelRepository:
         return Hotel(**row.model_dump())
 
     async def add(self, hotel: Hotel) -> Hotel:
-        return self._to_entity(await _save(self._session, HotelTable, asdict(hotel)))
+        return self._to_entity(await _insert(self._session, HotelTable, asdict(hotel)))
 
     async def update(self, hotel: Hotel) -> Hotel:
-        return await self.add(hotel)
+        await _update(self._session, HotelTable, asdict(hotel))
+        return hotel
 
     async def get(self, hotel_id: int) -> Hotel | None:
         query = select(HotelTable).where(HotelTable.id == hotel_id, col(HotelTable.is_active))
@@ -149,10 +167,11 @@ class SqlRoomRepository:
         return Room(**row.model_dump())
 
     async def add(self, room: Room) -> Room:
-        return self._to_entity(await _save(self._session, RoomTable, asdict(room)))
+        return self._to_entity(await _insert(self._session, RoomTable, asdict(room)))
 
     async def update(self, room: Room) -> Room:
-        return await self.add(room)
+        await _update(self._session, RoomTable, asdict(room))
+        return room
 
     async def get(self, room_id: int, *, for_update: bool = False) -> Room | None:
         query = select(RoomTable).where(RoomTable.id == room_id, col(RoomTable.is_active))
@@ -215,10 +234,11 @@ class SqlBookingRepository:
         return Booking(**row.model_dump())
 
     async def add(self, booking: Booking) -> Booking:
-        return self._to_entity(await _save(self._session, BookingTable, asdict(booking)))
+        return self._to_entity(await _insert(self._session, BookingTable, asdict(booking)))
 
     async def update(self, booking: Booking) -> Booking:
-        return await self.add(booking)
+        await _update(self._session, BookingTable, asdict(booking))
+        return booking
 
     async def get(self, booking_id: int, *, for_update: bool = False) -> Booking | None:
         query = select(BookingTable).where(
@@ -256,10 +276,26 @@ class SqlOutboxRepository:
         return OutboxMessage(**row.model_dump())
 
     async def add(self, message: OutboxMessage) -> OutboxMessage:
-        return self._to_message(await _save(self._session, OutboxTable, asdict(message)))
+        return self._to_message(await _insert(self._session, OutboxTable, asdict(message)))
 
     async def update(self, message: OutboxMessage) -> OutboxMessage:
-        return await self.add(message)
+        await _update(self._session, OutboxTable, asdict(message))
+        return message
+
+    async def update_many(self, messages: Sequence[OutboxMessage]) -> None:
+        """Write a whole batch in one round trip (bulk UPDATE by primary key)."""
+        if not messages:
+            return
+        rows = [
+            {
+                "id": m.id,
+                "attempts": m.attempts,
+                "last_error": m.last_error,
+                "processed_at": m.processed_at,
+            }
+            for m in messages
+        ]
+        await self._session.exec(update(OutboxTable), params=rows)
 
     async def fetch_pending(self, limit: int, max_attempts: int) -> list[OutboxMessage]:
         query = (

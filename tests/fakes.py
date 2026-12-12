@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from types import TracebackType
@@ -215,6 +216,10 @@ class FakeOutboxRepository:
 
     async def update(self, message: OutboxMessage) -> OutboxMessage:
         return self._t.save(message)
+
+    async def update_many(self, messages: Sequence[OutboxMessage]) -> None:
+        for message in messages:
+            self._t.save(message)
 
     async def fetch_pending(self, limit: int, max_attempts: int) -> list[OutboxMessage]:
         pending = [m for m in self._t.all() if m.processed_at is None and m.attempts < max_attempts]
