@@ -15,6 +15,7 @@ from app.presentation.api.routers import auth, bookings, health, hotels, rooms, 
 @asynccontextmanager
 async def production_lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Build real infrastructure (Postgres, Redis, Celery, JWT) for the app."""
+    from app.infrastructure.cache.eviction_guard import warn_if_evicting
     from app.infrastructure.cache.rate_limiter import RedisRateLimiter
     from app.infrastructure.cache.redis_cache import RedisCache
     from app.infrastructure.cache.session_store import RedisSessionStore
@@ -35,9 +36,10 @@ async def production_lifespan(app: FastAPI) -> AsyncIterator[None]:
     engine = create_engine(settings.database_url)
     session_factory = create_session_factory(engine)
     cache = RedisCache.from_url(settings.redis_cache_url)
-    state = RedisCache.from_url(settings.redis_state_url)  # no eviction
+    state = RedisCache.from_url(settings.redis_state_url)  # separate, no eviction
     await cache.ping()
     await state.ping()
+    await warn_if_evicting(state.client, "state")
 
     app.state.container = Container(
         uow_factory=lambda: SqlUnitOfWork(session_factory),

@@ -5,8 +5,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import jwt
 import pytest
+from redis import exceptions as redis_exceptions
 
 from app.domain.exceptions import AuthenticationError
+from app.infrastructure.cache.eviction_guard import warn_if_evicting
 from app.infrastructure.cache.rate_limiter import RedisRateLimiter
 from app.infrastructure.cache.redis_cache import RedisCache
 from app.infrastructure.notifications.email import build_booking_email, send_email
@@ -155,3 +157,22 @@ class TestRedisRateLimiter:
         assert count == 2
         pipe.incr.assert_called_once_with("ratelimit:k")
         pipe.expire.assert_called_once_with("ratelimit:k", 900, nx=True)
+
+
+class TestEvictionGuard:
+    @pytest.mark.parametrize(
+        ("policy", "warns"), [("noeviction", False), ("allkeys-lru", True), ("volatile-lru", True)]
+    )
+    async def test_warns_unless_noeviction(
+        self, policy: str, warns: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = MagicMock()
+        client.config_get = AsyncMock(return_value={"maxmemory-policy": policy})
+
+        assert await warn_if_evicting(client, "state") == policy
+        assert ("may delete sessions" in caplog.text) is warns
+
+    async def test_config_disabled_is_not_an_error(self) -> None:
+        client = MagicMock()
+        client.config_get = AsyncMock(side_effect=redis_exceptions.ResponseError("unknown command"))
+        assert await warn_if_evicting(client, "state") is None

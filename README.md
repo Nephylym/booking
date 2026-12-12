@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Nephylym/booking/actions/workflows/ci.yml/badge.svg)](https://github.com/Nephylym/booking/actions/workflows/ci.yml)
 ![Coverage](https://img.shields.io/badge/coverage-92%25-brightgreen)
-![Tests](https://img.shields.io/badge/tests-202%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-207%20passing-brightgreen)
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688)
 
@@ -113,7 +113,15 @@ cp .env.example .env        # then set SECRET_KEY and the SMTP credentials
 docker compose up --build
 ```
 
-Compose starts PostgreSQL, two Redis instances (one for the cache, one for the Celery broker), runs the migrations, and then starts the API, the outbox relay and the Celery worker.
+Compose starts PostgreSQL and three Redis instances, then runs the migrations, and then starts the API, the outbox relay and the Celery worker.
+
+| Redis | Holds | Eviction policy |
+| --- | --- | --- |
+| `redis_cache` (:6379) | Catalog cache | `allkeys-lru`: losing keys is fine |
+| `redis_celery` (:6380) | Celery queue | `noeviction` |
+| `redis_state` (:6381) | Sessions and login rate limits | `noeviction`, with AOF persistence |
+
+Sessions must never live in an LRU cache. When memory filled up, Redis would delete them and log users out, and it would also reset the brute-force counters. At startup the API warns if the state Redis is set to evict keys.
 
 To also run Prometheus at <http://localhost:9090>, already scraping the API:
 
@@ -151,7 +159,7 @@ All settings come from environment variables or from `.env`. See [`.env.example`
 | `DATABASE_URL` | `postgresql+asyncpg://user:password@host:5432/db` |
 | `REDIS_CACHE_URL` | Redis for the cache (may evict keys) |
 | `REDIS_CELERY_URL` | Redis for the Celery broker |
-| `REDIS_STATE_URL` | Redis for sessions and login rate limits; must use `maxmemory-policy noeviction` |
+| `REDIS_STATE_URL` | Separate Redis for sessions and login rate limits; must use `maxmemory-policy noeviction` |
 | `ACCESS_TOKEN_MINUTES` / `REFRESH_TOKEN_DAYS` | Token lifetimes (15 minutes and 7 days by default) |
 | `LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING` or `ERROR` |
 | `SMTP_HOST`, `SMTP_PORT`, `EMAIL_SENDER`, `SMTP_PASSWORD` | SMTP settings for confirmation emails |
@@ -235,7 +243,7 @@ sum(increase(http_requests_total{route="/auth/login",status="429"}[1h]))
 
 ## Tests and code quality
 
-**202 tests, 92% coverage.** CI fails the build if coverage drops below 90%.
+**207 tests, 92% coverage.** CI fails the build if coverage drops below 90%.
 
 ```bash
 pytest                # unit and API tests: no database or Redis needed
