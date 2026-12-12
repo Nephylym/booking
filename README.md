@@ -1,8 +1,8 @@
 # Booking API
 
 [![CI](https://github.com/Nephylym/booking/actions/workflows/ci.yml/badge.svg)](https://github.com/Nephylym/booking/actions/workflows/ci.yml)
-![Coverage](https://img.shields.io/badge/coverage-92%25-brightgreen)
-![Tests](https://img.shields.io/badge/tests-207%20passing-brightgreen)
+![Coverage](https://img.shields.io/badge/coverage-94%25-brightgreen)
+![Tests](https://img.shields.io/badge/tests-220%20passing-brightgreen)
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688)
 
@@ -23,7 +23,7 @@ The project follows **Clean Architecture**: business rules do not depend on Fast
 - **Bookings**: price quotes, booking with row-level locking, a date overlap check, payment from the user's points, and cancellation with a refund. A booking can be cancelled only before check-in.
 - **Pagination**: every list endpoint takes `limit` (1–100, default 20) and `offset`, and returns `{items, total, limit, offset}`.
 - **Caching**: hotel lists, hotel details and room lists are cached in Redis and cleared on every change.
-- **Transactional outbox**: a booking and its confirmation email are written in the same database transaction. A relay process hands the emails to Celery, retries failures with a cap on attempts, and can run as several copies thanks to `SKIP LOCKED`. A booking never goes without its email, and a rolled-back booking never sends one.
+- **Transactional outbox and idempotent delivery**: a booking and its confirmation email are written in the same database transaction, and the `email_deliveries` table makes sure each email is sent only once, even if Celery gets the task twice. A relay process hands the emails to Celery, retries failures with a cap on attempts, and can run as several copies thanks to `SKIP LOCKED`. A booking never goes without its email, and a rolled-back booking never sends one.
 - **Background jobs**: a Celery worker sends confirmation emails over SMTP and retries on failure.
 - **Migrations**: Alembic manages the database schema.
 - **Observability**: one log line per request, with method, path, status, duration and an `X-Request-ID` that is echoed back. Prometheus metrics are served at `/metrics`: request counts by route template and status, a latency histogram, and requests in flight. `/health` is the liveness probe; `/health/ready` checks PostgreSQL and Redis and answers `503` if either is down.
@@ -218,10 +218,24 @@ POST /bookings ── one transaction ──▶ bookings row + outbox_messages r
                                                │
                           outbox relay (polls, SKIP LOCKED)
                                                │
-                                    Celery queue ──▶ worker ──▶ SMTP
+                                    Celery queue ──▶ worker ──▶ claim in email_deliveries ──▶ SMTP
 ```
 
-If the broker is down, the booking still succeeds. The relay keeps the message and retries it on later runs; after 10 failed attempts it stops and logs an error. Delivery is at least once: if the relay crashes between handing a message to Celery and marking it sent, that email can go out twice.
+If the broker is down, the booking still succeeds. The relay keeps the message and retries it on later runs; after 10 failed attempts it stops and logs an error.
+
+### Each email is sent once
+
+The outbox and Celery deliver tasks at least once, so the same task can arrive twice: the relay may crash after queueing, the broker may redeliver, or two workers may pick up copies. To stop duplicates, the worker records every email in the `email_deliveries` table under an idempotency key, such as `booking_confirmed:42`.
+
+1. **Claim.** One atomic `INSERT … ON CONFLICT DO UPDATE … WHERE` either creates the row with status `sending` and a 2-minute lease, or takes over a row whose last attempt failed or whose lease has run out. Concurrent workers queue on the unique index, and only one of them gets the claim.
+2. **Send** over SMTP, then mark the row `sent`. If sending fails, mark it `failed` and let Celery retry.
+3. **Everyone else:**
+   - a task whose key is already `sent` does nothing;
+   - a task that finds a live claim retries after the lease. By then the email is either sent, so the task skips it, or the claim is free again because the first worker died.
+
+Each email also carries a stable `Message-ID` (for example `<booking-42.confirmation@your-domain>`), so mail servers and clients can recognise a duplicate too.
+
+**The one remaining gap.** A worker could crash after the SMTP server accepted the email but before the row was marked `sent`. When the lease runs out, the email is sent again. No system can rule this out with SMTP, because sending and recording cannot share one transaction. The lease makes this window short and rare, and the stable `Message-ID` lets mail clients drop the copy.
 
 ## Monitoring
 
@@ -243,7 +257,7 @@ sum(increase(http_requests_total{route="/auth/login",status="429"}[1h]))
 
 ## Tests and code quality
 
-**207 tests, 92% coverage.** CI fails the build if coverage drops below 90%.
+**220 tests, 94% coverage.** CI fails the build if coverage drops below 90%.
 
 ```bash
 pytest                # unit and API tests: no database or Redis needed
@@ -259,7 +273,7 @@ pytest -m integration
 
 - `tests/unit` covers domain rules, every use case (with in-memory fakes from `tests/fakes.py`), and the JWT, Redis, rate limiter and email adapters (with mocks).
 - `tests/api` covers the real FastAPI app over HTTP, wired to the same fakes.
-- `tests/integration` runs on real PostgreSQL and Redis. It covers the SQL repositories, the availability query, Redis, the outbox, and two race tests: five users booking the same room at once (exactly one wins), and four outbox relays running in parallel (each email is sent exactly once). These tests are skipped unless `TEST_DATABASE_URL` and `TEST_REDIS_URL` are set, and they empty the given database and Redis DB, so point them at a throwaway database.
+- `tests/integration` runs on real PostgreSQL and Redis. It covers the SQL repositories, the availability query, Redis, the outbox, and race tests: five users booking the same room at once (exactly one wins), four outbox relays running in parallel, and five workers delivering the same email (it is sent once). It also runs the real Celery task twice for one booking and checks that SMTP is called once. These tests are skipped unless `TEST_DATABASE_URL` and `TEST_REDIS_URL` are set, and they empty the given database and Redis DB, so point them at a throwaway database.
 
 GitHub Actions runs two jobs on every push and pull request: lint, types and unit tests; and integration tests with PostgreSQL and Redis service containers, which also check that the Alembic migrations match the models.
 

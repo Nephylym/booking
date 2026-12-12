@@ -7,11 +7,12 @@ import jwt
 import pytest
 from redis import exceptions as redis_exceptions
 
+from app.application.email_delivery import OutgoingEmail
 from app.domain.exceptions import AuthenticationError
 from app.infrastructure.cache.eviction_guard import warn_if_evicting
 from app.infrastructure.cache.rate_limiter import RedisRateLimiter
 from app.infrastructure.cache.redis_cache import RedisCache
-from app.infrastructure.notifications.email import build_booking_email, send_email
+from app.infrastructure.notifications.email import SmtpEmailSender, booking_confirmation, to_mime
 from app.infrastructure.security.passwords import Argon2PasswordHasher
 from app.infrastructure.security.tokens import JwtTokenService
 
@@ -93,8 +94,8 @@ class TestRedisCache:
         client.delete.assert_awaited_once_with("hotels:list:a", "hotels:list:b")
 
 
-def test_booking_email_content() -> None:
-    message = build_booking_email(
+def make_confirmation() -> OutgoingEmail:
+    return booking_confirmation(
         sender="noreply@example.com",
         recipient="guest@example.com",
         booking_id=7,
@@ -103,31 +104,36 @@ def test_booking_email_content() -> None:
         date_to="2030-01-13",
         total_price=300,
     )
-    assert message["Subject"] == "Booking #7 confirmed"
+
+
+def test_booking_email_content() -> None:
+    email = make_confirmation()
+    assert email.idempotency_key == "booking_confirmed:7"
+    assert email.subject == "Booking #7 confirmed"
+    assert "room 101" in email.body
+    assert "300 points" in email.body
+    # Built twice, the same email is identical, Message-ID included.
+    assert make_confirmation() == email
+    assert email.message_id == "<booking-7.confirmation@example.com>"
+
+
+def test_mime_message_carries_stable_message_id() -> None:
+    message = to_mime(make_confirmation(), sender="noreply@example.com")
+    assert message["Message-ID"] == "<booking-7.confirmation@example.com>"
     assert message["To"] == "guest@example.com"
-    body = message.get_content()
-    assert "room 101" in body
-    assert "300 points" in body
 
 
-def test_send_email_uses_smtp() -> None:
-    message = build_booking_email(
-        sender="a@example.com",
-        recipient="b@example.com",
-        booking_id=1,
-        room_number="1",
-        date_from="2030-01-01",
-        date_to="2030-01-02",
-        total_price=1,
-    )
+async def test_smtp_sender() -> None:
+    sender = SmtpEmailSender(host="smtp.test", port=587, user="a@example.com", password="p")
     with patch("app.infrastructure.notifications.email.smtplib.SMTP") as smtp:
-        send_email(message, host="smtp.test", port=587, user="a@example.com", password="p")
+        await sender.send(make_confirmation())
 
     server = smtp.return_value.__enter__.return_value
     smtp.assert_called_once_with("smtp.test", 587, timeout=30)
     server.starttls.assert_called_once()
     server.login.assert_called_once_with("a@example.com", "p")
-    server.send_message.assert_called_once_with(message)
+    sent = server.send_message.call_args.args[0]
+    assert sent["Subject"] == "Booking #7 confirmed"
 
 
 class TestRedisRateLimiter:

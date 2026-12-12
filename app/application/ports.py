@@ -11,6 +11,7 @@ from types import TracebackType
 from typing import Any, Protocol, Self
 
 from app.application.dto import AvailabilityQuery, Page, Pagination
+from app.application.email_delivery import ClaimResult, OutgoingEmail
 from app.application.outbox import OutboxMessage
 from app.domain.entities import Booking, Hotel, Room, StayPeriod, User
 
@@ -163,6 +164,23 @@ class BookingNotifier(Protocol):
         date_to: date,
         total_price: int,
     ) -> None: ...
+
+
+class EmailDeliveryLog(Protocol):
+    """The email_deliveries table. Every method is atomic on its own and commits."""
+
+    async def claim(
+        self, key: str, recipient: str, now: datetime, lease_until: datetime
+    ) -> ClaimResult:
+        """Claim the key for sending unless it is sent or claimed by a live lease."""
+        ...
+
+    async def mark_sent(self, key: str, at: datetime) -> None: ...
+    async def mark_failed(self, key: str, error: str, at: datetime) -> None: ...
+
+
+class EmailSender(Protocol):
+    async def send(self, email: OutgoingEmail) -> None: ...
 
 
 class Clock(Protocol):

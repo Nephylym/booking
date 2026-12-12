@@ -1,9 +1,13 @@
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 
-def create_engine(database_url: str) -> AsyncEngine:
+def create_engine(database_url: str, *, pooled: bool = True) -> AsyncEngine:
+    """`pooled=False` for short-lived event loops (e.g. one asyncio.run per Celery task)."""
+    if not pooled:
+        return create_async_engine(database_url, poolclass=NullPool)
     return create_async_engine(database_url, pool_pre_ping=True)
 
 
