@@ -1,5 +1,6 @@
 import redis.asyncio as redis
 
+from app.infrastructure.cache.eviction_guard import warn_if_evicting
 from app.infrastructure.cache.rate_limiter import RedisRateLimiter
 from app.infrastructure.cache.redis_cache import RedisCache
 from app.infrastructure.cache.session_store import RedisSessionStore
@@ -55,3 +56,14 @@ async def test_session_store(redis_sessions: RedisSessionStore, redis_client: re
     await redis_sessions.revoke_all(1)
     assert await redis_sessions.current_token(1, "laptop") is None
     assert await redis_sessions.current_token(2, "phone") == "t3"  # other users untouched
+
+
+async def test_eviction_guard_reads_real_policy(redis_client: redis.Redis) -> None:
+    original = (await redis_client.config_get("maxmemory-policy"))["maxmemory-policy"]
+    try:
+        await redis_client.config_set("maxmemory-policy", "allkeys-lru")
+        assert await warn_if_evicting(redis_client, "test") == "allkeys-lru"
+        await redis_client.config_set("maxmemory-policy", "noeviction")
+        assert await warn_if_evicting(redis_client, "test") == "noeviction"
+    finally:
+        await redis_client.config_set("maxmemory-policy", original)

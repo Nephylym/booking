@@ -5,14 +5,16 @@ x-app: &app
     DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
     REDIS_CACHE_URL: redis://redis_cache:6379/0
     REDIS_CELERY_URL: redis://redis_celery:6379/0
-    # Sessions and rate limits: this Redis never evicts keys (unlike the cache).
-    REDIS_STATE_URL: redis://redis_celery:6379/1
+    # Sessions and rate limits live in their own Redis that never evicts keys.
+    REDIS_STATE_URL: redis://redis_state:6379/0
   depends_on:
     db:
       condition: service_healthy
     redis_cache:
       condition: service_healthy
     redis_celery:
+      condition: service_healthy
+    redis_state:
       condition: service_healthy
 
 services:
@@ -40,6 +42,8 @@ services:
       redis_cache:
         condition: service_healthy
       redis_celery:
+        condition: service_healthy
+      redis_state:
         condition: service_healthy
 
   celery_worker:
@@ -81,6 +85,10 @@ services:
       timeout: 5s
       retries: 5
 
+  # Three Redis instances, one per kind of data:
+  #   redis_cache  - disposable cache, evicts least recently used keys when full
+  #   redis_celery - Celery broker, must not lose queued tasks
+  #   redis_state  - sessions and login rate limits, must not lose keys
   redis_cache:
     image: redis:7-alpine
     command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
@@ -103,5 +111,23 @@ services:
       timeout: 5s
       retries: 5
 
+  redis_state:
+    image: redis:7-alpine
+    # noeviction: when full, Redis refuses writes instead of silently dropping
+    # sessions. appendonly: sessions survive a restart of the container.
+    command: >-
+      redis-server --maxmemory 256mb --maxmemory-policy noeviction
+      --appendonly yes --appendfsync everysec
+    volumes:
+      - redis_state_data:/data
+    ports:
+      - "6381:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
 volumes:
   postgres_data:
+  redis_state_data:
