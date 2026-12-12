@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Nephylym/booking/actions/workflows/ci.yml/badge.svg)](https://github.com/Nephylym/booking/actions/workflows/ci.yml)
 ![Coverage](https://img.shields.io/badge/coverage-94%25-brightgreen)
-![Tests](https://img.shields.io/badge/tests-220%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-228%20passing-brightgreen)
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688)
 
@@ -211,6 +211,13 @@ curl "http://localhost:8000/rooms/available?date_from=2030-06-01&date_to=2030-06
 
 Errors use one format: `{"detail": "..."}`. For example, `404` means not found, `403` means not the owner, `409` means the room is already booked or the name is taken, `402` means not enough points, and `429` means too many failed logins (see the `Retry-After` header).
 
+## Query efficiency (no N+1)
+
+- **No lazy loading.** There are no ORM relationships. Repositories return plain domain objects, so nothing can quietly fire a query per row inside a loop.
+- **Lists use a fixed number of queries.** Each list is one page query plus `COUNT`, whatever the data size. Availability search is one `JOIN` with `NOT EXISTS`, so rooms are never checked one by one.
+- **Writes skip the read.** An update is a single `UPDATE` by primary key, with no `SELECT` first. The outbox relay writes a whole batch with one bulk `UPDATE`, so a batch of 50 messages costs 2 queries instead of 101.
+- **Guarded by tests.** `tests/integration/test_query_counts.py` counts the real SQL statements for every list with 1 and 25 rows, plus the relay and updates. The build fails if the counts start to grow with the data.
+
 ## How the email outbox works
 
 ```
@@ -257,7 +264,7 @@ sum(increase(http_requests_total{route="/auth/login",status="429"}[1h]))
 
 ## Tests and code quality
 
-**220 tests, 94% coverage.** CI fails the build if coverage drops below 90%.
+**228 tests, 94% coverage.** CI fails the build if coverage drops below 90%.
 
 ```bash
 pytest                # unit and API tests: no database or Redis needed

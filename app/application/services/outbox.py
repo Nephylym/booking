@@ -55,6 +55,7 @@ class OutboxRelay:
         sent = failed = 0
         async with self._uow as uow:
             messages = await uow.outbox.fetch_pending(self._batch_size, self._max_attempts)
+            processed: list[OutboxMessage] = []
             for message in messages:
                 handler = self._handlers.get(message.topic)
                 try:
@@ -63,12 +64,13 @@ class OutboxRelay:
                     await handler(message.payload)
                 except Exception as exc:
                     failed += 1
-                    message = message.mark_failed(repr(exc))
-                    self._log_failure(message)
+                    processed.append(message.mark_failed(repr(exc)))
+                    self._log_failure(processed[-1])
                 else:
                     sent += 1
-                    message = message.mark_delivered(self._clock.now())
-                await uow.outbox.update(message)
+                    processed.append(message.mark_delivered(self._clock.now()))
+            # One write for the whole batch, not one per message.
+            await uow.outbox.update_many(processed)
             await uow.commit()
         return RelayResult(sent=sent, failed=failed)
 
