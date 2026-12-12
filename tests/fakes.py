@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from dataclasses import dataclass, field
@@ -10,6 +11,7 @@ from types import TracebackType
 from typing import Any, Protocol, Self
 
 from app.application.dto import AvailabilityQuery, Page, Pagination
+from app.application.email_delivery import ClaimResult, DeliveryStatus, OutgoingEmail
 from app.application.outbox import OutboxMessage
 from app.application.ports import (
     BookingRepository,
@@ -317,6 +319,68 @@ class FakeSessionStore:
     async def revoke_all(self, user_id: int) -> None:
         for key in [k for k in self.sessions if k[0] == user_id]:
             del self.sessions[key]
+
+
+@dataclass
+class DeliveryRecord:
+    recipient: str
+    status: DeliveryStatus
+    attempts: int
+    lease_until: datetime | None
+    sent_at: datetime | None = None
+    last_error: str | None = None
+
+
+class FakeEmailDeliveryLog:
+    """Same rules as the SQL claim statement, kept in a dict."""
+
+    def __init__(self) -> None:
+        self.records: dict[str, DeliveryRecord] = {}
+
+    async def claim(
+        self, key: str, recipient: str, now: datetime, lease_until: datetime
+    ) -> ClaimResult:
+        record = self.records.get(key)
+        if record is None:
+            self.records[key] = DeliveryRecord(recipient, DeliveryStatus.SENDING, 1, lease_until)
+            return ClaimResult.CLAIMED
+        if record.status is DeliveryStatus.SENT:
+            return ClaimResult.ALREADY_SENT
+        lease_over = record.lease_until is not None and record.lease_until < now
+        if record.status is DeliveryStatus.FAILED or lease_over:
+            record.status = DeliveryStatus.SENDING
+            record.attempts += 1
+            record.lease_until = lease_until
+            return ClaimResult.CLAIMED
+        return ClaimResult.IN_PROGRESS
+
+    async def mark_sent(self, key: str, at: datetime) -> None:
+        record = self.records[key]
+        if record.status is DeliveryStatus.SENDING:
+            record.status, record.sent_at, record.lease_until = DeliveryStatus.SENT, at, None
+
+    async def mark_failed(self, key: str, error: str, at: datetime) -> None:
+        record = self.records[key]
+        if record.status is DeliveryStatus.SENDING:
+            record.status, record.last_error, record.lease_until = (
+                DeliveryStatus.FAILED,
+                error,
+                None,
+            )
+
+
+@dataclass
+class FakeEmailSender:
+    sent: list[OutgoingEmail] = field(default_factory=list)
+    fail: bool = False
+    delay: float = 0.0  # > 0 lets concurrent tasks interleave, like a real SMTP call
+
+    async def send(self, email: OutgoingEmail) -> None:
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.fail:
+            raise ConnectionError("SMTP server is down")
+        self.sent.append(email)
 
 
 class FakePasswordHasher:

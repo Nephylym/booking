@@ -49,6 +49,11 @@ services:
   celery_worker:
     <<: *app
     command: celery -A app.infrastructure.notifications.celery_app worker --loglevel=info
+    depends_on:
+      migrate:  # the worker records deliveries in the email_deliveries table
+        condition: service_completed_successfully
+      redis_celery:
+        condition: service_healthy
 
   outbox_relay:
     <<: *app

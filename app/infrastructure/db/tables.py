@@ -107,3 +107,28 @@ class OutboxTable(SQLModel, table=True):
     )
     attempts: int = 0
     last_error: str | None = None
+
+
+class EmailDeliveryTable(SQLModel, table=True):
+    """One row per email ever attempted; the unique key makes sending idempotent."""
+
+    __tablename__ = "email_deliveries"
+    __table_args__ = (
+        CheckConstraint("status IN ('sending', 'sent', 'failed')", name="status_valid"),
+        CheckConstraint("status <> 'sent' OR sent_at IS NOT NULL", name="sent_has_time"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    idempotency_key: str = Field(unique=True, index=True)
+    recipient: str
+    status: str
+    attempts: int = 0
+    lease_until: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    sent_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    last_error: str | None = None
+    created_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    updated_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
